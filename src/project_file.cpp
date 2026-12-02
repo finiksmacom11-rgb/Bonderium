@@ -1,5 +1,6 @@
 #include "project_file.h"
 
+#include <algorithm>
 #include <cmath>
 #include <exception>
 #include <iomanip>
@@ -53,11 +54,41 @@ bool valid_config(const simulation::Config& config)
         config.thermostat <=
             simulation::Thermostat::acceleration_damping &&
         config.boundary_mode >= simulation::BoundaryMode::none &&
-        config.boundary_mode <= simulation::BoundaryMode::reflective &&
+        config.boundary_mode <= simulation::BoundaryMode::periodic &&
         config.coulomb_solver >= simulation::CoulombSolver::direct &&
         config.coulomb_solver <= simulation::CoulombSolver::barnes_hut &&
         (config.thermostat != simulation::Thermostat::berendsen ||
             config.thermostat_rate > 0.0);
+}
+
+bool valid_periodic_state(const simulation::Engine& engine)
+{
+    const simulation::Config& config = engine.config();
+    if (config.boundary_mode != simulation::BoundaryMode::periodic)
+    {
+        return true;
+    }
+
+    const double length = config.boundary_max - config.boundary_min;
+    if (!std::isfinite(length) || length <= 0.0 || length > 1e9 ||
+        config.gravity_z != 0.0 || !engine.walls().empty())
+    {
+        return false;
+    }
+    double maximum_sigma = 0.0;
+    for (const simulation::Particle& particle : engine.particles())
+    {
+        if (particle.charge != 0.0 ||
+            !std::isfinite(particle.sigma) || particle.sigma <= 0.0)
+        {
+            return false;
+        }
+        maximum_sigma = (std::max)(maximum_sigma, particle.sigma);
+    }
+    constexpr double contact_scale = 1.122462048309373;
+    const double interaction_cutoff = (std::max)(
+        config.cutoff, maximum_sigma * contact_scale);
+    return interaction_cutoff <= length * 0.5;
 }
 
 bool read_count(std::istream& input, std::size_t& count)
@@ -83,7 +114,7 @@ bool save(std::ostream& output, const simulation::Engine& engine,
 {
     error.clear();
     const simulation::Config& config = engine.config();
-    if (!valid_config(config) ||
+    if (!valid_config(config) || !valid_periodic_state(engine) ||
         engine.particles().size() > maximum_project_items ||
         engine.bonds().size() > maximum_project_items ||
         engine.angles().size() > maximum_project_items ||
@@ -199,7 +230,7 @@ bool load(std::istream& input, simulation::Engine& engine, std::string& error)
             thermostat >
                 enum_value(simulation::Thermostat::acceleration_damping) ||
             boundary_mode < enum_value(simulation::BoundaryMode::none) ||
-            boundary_mode > enum_value(simulation::BoundaryMode::reflective) ||
+            boundary_mode > enum_value(simulation::BoundaryMode::periodic) ||
             coulomb_solver < enum_value(simulation::CoulombSolver::direct) ||
             coulomb_solver >
                 enum_value(simulation::CoulombSolver::barnes_hut))

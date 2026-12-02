@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <dwmapi.h>
 #include <GL/gl.h>
 #include <commdlg.h>
 #include <psapi.h>
@@ -20,7 +21,9 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <new>
 #include <random>
@@ -43,27 +46,17 @@ constexpr wchar_t element_table_window_class_name[] =
 constexpr wchar_t calculator_window_class_name[] =
     L"BonderiumCalculatorWindow";
 
-constexpr int toolbar_height = 62;
-constexpr int footer_height = 116;
-constexpr int tools_panel_width = 220;
-constexpr int workspace_rail_width = 60;
-constexpr int interaction_tool_left = 798;
-constexpr int interaction_tool_width = 112;
-constexpr int interaction_tool_top = 14;
-constexpr int interaction_tool_height = 34;
-constexpr int auto_config_tool_left = 920;
-constexpr int auto_config_tool_width = 66;
-constexpr int auto_config_tool_top = 14;
-constexpr int auto_config_tool_height = 34;
-constexpr int restart_tool_left = 994;
-constexpr int restart_tool_width = 78;
-constexpr int restart_tool_top = 14;
-constexpr int restart_tool_height = 34;
+constexpr int toolbar_height = 82;
+constexpr int footer_height = 126;
+constexpr int status_bar_height = 30;
+constexpr int tools_panel_width = 324;
+constexpr int workspace_rail_width = 82;
 constexpr UINT_PTR camera_timer_id = 1;
 constexpr UINT_PTR telemetry_timer_id = 2;
 constexpr UINT_PTR simulation_timer_id = 3;
 constexpr UINT_PTR button_help_timer_id = 4;
-constexpr UINT button_help_delay_ms = 2000;
+constexpr UINT_PTR button_ripple_timer_id = 5;
+constexpr std::uint64_t button_ripple_duration_ms = 360;
 constexpr UINT_PTR motion_timer_interval_ms = 16;
 constexpr UINT simulation_timer_interval_ms = 8;
 constexpr unsigned int maximum_catch_up_steps = 12;
@@ -147,10 +140,10 @@ struct VisualPalette
 };
 
 constexpr VisualPalette visual_palettes[]{
-    {RGB(10, 14, 22), RGB(15, 20, 30), RGB(13, 18, 27),
-        RGB(37, 49, 66), RGB(228, 236, 247), RGB(128, 144, 164),
-        RGB(69, 214, 201), RGB(160, 132, 255), RGB(255, 174, 94),
-        RGB(20, 27, 39), RGB(26, 55, 61)},
+    {RGB(3, 3, 4), RGB(7, 7, 8), RGB(6, 6, 7),
+        RGB(38, 23, 12), RGB(240, 235, 227), RGB(145, 128, 111),
+        RGB(255, 104, 0), RGB(160, 132, 255), RGB(255, 174, 94),
+        RGB(12, 10, 8), RGB(43, 23, 8)},
     {RGB(12, 21, 31), RGB(19, 32, 45), RGB(16, 28, 40),
         RGB(45, 70, 88), RGB(229, 242, 250), RGB(135, 165, 184),
         RGB(92, 207, 240), RGB(120, 171, 235), RGB(113, 220, 199),
@@ -348,14 +341,15 @@ bool process_memory_available = false;
 bool grid_visible = true;
 bool fps_overlay_visible = false;
 bool toolbar_visible = true;
-bool footer_visible = false;
-bool tools_panel_visible = false;
+bool footer_visible = true;
+bool tools_panel_visible = true;
 VisualStyle visual_style = VisualStyle::deep_space;
-WorkspacePage workspace_page = WorkspacePage::closed;
+WorkspacePage workspace_page = WorkspacePage::objects;
 bool fullscreen = false;
 bool separate_interface_windows = false;
 bool english_language = false;
 double time_flow_factor = 1.0;
+std::filesystem::path user_settings_file;
 bool time_slider_dragging = false;
 WINDOWPLACEMENT windowed_placement{};
 LONG_PTR windowed_style = 0;
@@ -430,6 +424,17 @@ POINT pointer_position{};
 POINT workspace_pointer_position{};
 POINT drag_last_position{};
 POINT force_drag_start_position{};
+
+struct ButtonRippleState
+{
+    HWND window = nullptr;
+    RECT area{};
+    POINT origin{};
+    std::uint64_t started_at = 0;
+    bool active = false;
+};
+
+ButtonRippleState button_ripple;
 
 const wchar_t* localized_text(
     const wchar_t* russian, const wchar_t* english)
@@ -713,36 +718,109 @@ const wchar_t* translate_ui_text(const wchar_t* text)
     return text;
 }
 
-bool save_user_preference(const wchar_t* name, DWORD value)
+bool read_setting_text(const wchar_t* section, const wchar_t* name,
+    std::wstring& value)
 {
-    HKEY key = nullptr;
-    const LSTATUS open_status = RegCreateKeyExW(HKEY_CURRENT_USER,
-        L"Software\\Bonderium", 0, nullptr, 0, KEY_SET_VALUE, nullptr,
-        &key, nullptr);
-    if (open_status != ERROR_SUCCESS)
+    if (user_settings_file.empty())
     {
         return false;
     }
 
-    const LSTATUS write_status = RegSetValueExW(key, name, 0, REG_DWORD,
-        reinterpret_cast<const BYTE*>(&value), sizeof(value));
-    RegCloseKey(key);
-    return write_status == ERROR_SUCCESS;
+    wchar_t buffer[128]{};
+    const DWORD length = GetPrivateProfileStringW(section, name, L"",
+        buffer, static_cast<DWORD>(std::size(buffer)),
+        user_settings_file.c_str());
+    if (length == 0 || length >= std::size(buffer))
+    {
+        return false;
+    }
+    value.assign(buffer, length);
+    return true;
 }
 
-void load_user_preferences()
+bool read_setting_integer(const wchar_t* section, const wchar_t* name,
+    int& value)
+{
+    std::wstring text;
+    if (!read_setting_text(section, name, text))
+    {
+        return false;
+    }
+
+    wchar_t* end = nullptr;
+    const long parsed = std::wcstol(text.c_str(), &end, 10);
+    if (end == text.c_str() || *end != L'\0' ||
+        parsed < (std::numeric_limits<int>::min)() ||
+        parsed > (std::numeric_limits<int>::max)())
+    {
+        return false;
+    }
+    value = static_cast<int>(parsed);
+    return true;
+}
+
+bool read_setting_unsigned(const wchar_t* section, const wchar_t* name,
+    std::uint64_t& value)
+{
+    std::wstring text;
+    if (!read_setting_text(section, name, text))
+    {
+        return false;
+    }
+
+    wchar_t* end = nullptr;
+    if (text.front() == L'-')
+    {
+        return false;
+    }
+    const unsigned long long parsed = std::wcstoull(text.c_str(), &end, 10);
+    if (end == text.c_str() || *end != L'\0')
+    {
+        return false;
+    }
+    value = static_cast<std::uint64_t>(parsed);
+    return true;
+}
+
+bool read_setting_double(const wchar_t* section, const wchar_t* name,
+    double& value)
+{
+    std::wstring text;
+    if (!read_setting_text(section, name, text))
+    {
+        return false;
+    }
+
+    wchar_t* end = nullptr;
+    const double parsed = std::wcstod(text.c_str(), &end);
+    if (end == text.c_str() || *end != L'\0' || !std::isfinite(parsed))
+    {
+        return false;
+    }
+    value = parsed;
+    return true;
+}
+
+bool read_setting_bool(const wchar_t* section, const wchar_t* name,
+    bool& value)
+{
+    int parsed = 0;
+    if (!read_setting_integer(section, name, parsed) ||
+        (parsed != 0 && parsed != 1))
+    {
+        return false;
+    }
+    value = parsed != 0;
+    return true;
+}
+
+void load_legacy_language_preference()
 {
     HKEY key = nullptr;
     const LSTATUS open_status = RegOpenKeyExW(HKEY_CURRENT_USER,
         L"Software\\Bonderium", 0, KEY_QUERY_VALUE, &key);
-    if (open_status == ERROR_FILE_NOT_FOUND)
-    {
-        return;
-    }
     if (open_status != ERROR_SUCCESS)
     {
-        MessageBoxW(nullptr, L"Не удалось загрузить настройки пользователя.",
-            L"Bonderium", MB_OK | MB_ICONERROR);
         return;
     }
 
@@ -756,6 +834,221 @@ void load_user_preferences()
         english_language = value != 0;
     }
     RegCloseKey(key);
+}
+
+bool save_user_settings(HWND owner)
+{
+    if (user_settings_file.empty())
+    {
+        MessageBoxW(owner,
+            L"Не удалось определить папку для файла настроек.",
+            L"Bonderium", MB_OK | MB_ICONERROR);
+        return false;
+    }
+
+    std::error_code file_error;
+    std::filesystem::create_directories(
+        user_settings_file.parent_path(), file_error);
+    if (file_error)
+    {
+        MessageBoxW(owner,
+            L"Не удалось создать папку для файла настроек.",
+            L"Bonderium", MB_OK | MB_ICONERROR);
+        return false;
+    }
+
+    const std::filesystem::path temporary_file =
+        user_settings_file.wstring() + L".tmp";
+    std::ofstream output(temporary_file, std::ios::out | std::ios::trunc);
+    if (!output)
+    {
+        MessageBoxW(owner, L"Не удалось записать файл настроек.",
+            L"Bonderium", MB_OK | MB_ICONERROR);
+        return false;
+    }
+
+    const simulation::Config& config = simulation_engine.config();
+    const WorkspacePage saved_page =
+        workspace_page >= WorkspacePage::objects &&
+            workspace_page <= WorkspacePage::experiments
+        ? workspace_page : WorkspacePage::objects;
+    output << std::setprecision(17)
+        << "[Appearance]\n"
+        << "VisualStyle=" << static_cast<int>(visual_style) << '\n'
+        << "English=" << (english_language ? 1 : 0) << '\n'
+        << "GraphicsQuality=" << static_cast<int>(graphics_quality) << '\n'
+        << "GridVisible=" << (grid_visible ? 1 : 0) << '\n'
+        << "FpsOverlay=" << (fps_overlay_visible ? 1 : 0) << '\n'
+        << "ToolbarVisible=" << (toolbar_visible ? 1 : 0) << '\n'
+        << "FooterVisible=" << (footer_visible ? 1 : 0) << '\n'
+        << "ToolsPanelVisible=" << (tools_panel_visible ? 1 : 0) << '\n'
+        << "TimeFlowFactor=" << time_flow_factor << '\n'
+        << "RamBudgetBytes=" << ram_budget_bytes << '\n'
+        << "WorkspacePage=" << static_cast<int>(saved_page) << '\n'
+        << "\n[Simulation]\n"
+        << "TimeStep=" << config.time_step << '\n'
+        << "Cutoff=" << config.cutoff << '\n'
+        << "NeighborSkin=" << config.neighbor_skin << '\n'
+        << "TargetTemperature=" << config.target_temperature << '\n'
+        << "ThermostatRate=" << config.thermostat_rate << '\n'
+        << "GravityZ=" << config.gravity_z << '\n'
+        << "CoulombConstant=" << config.coulomb_constant << '\n'
+        << "BarnesHutTheta=" << config.barnes_hut_theta << '\n'
+        << "WallStiffness=" << config.wall_stiffness << '\n'
+        << "BoundaryMin=" << config.boundary_min << '\n'
+        << "BoundaryMax=" << config.boundary_max << '\n'
+        << "Restitution=" << config.restitution << '\n'
+        << "MaximumSpeed=" << config.maximum_speed << '\n'
+        << "TwoDimensional=" << (config.two_dimensional ? 1 : 0) << '\n'
+        << "Integrator=" << static_cast<int>(config.integrator) << '\n'
+        << "Thermostat=" << static_cast<int>(config.thermostat) << '\n'
+        << "BoundaryMode=" << static_cast<int>(config.boundary_mode) << '\n'
+        << "CoulombSolver=" << static_cast<int>(config.coulomb_solver) << '\n';
+    output.flush();
+    if (!output)
+    {
+        output.close();
+        DeleteFileW(temporary_file.c_str());
+        MessageBoxW(owner, L"Не удалось полностью записать настройки.",
+            L"Bonderium", MB_OK | MB_ICONERROR);
+        return false;
+    }
+    output.close();
+
+    if (!MoveFileExW(temporary_file.c_str(), user_settings_file.c_str(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    {
+        DeleteFileW(temporary_file.c_str());
+        MessageBoxW(owner, L"Не удалось сохранить файл настроек.",
+            L"Bonderium", MB_OK | MB_ICONERROR);
+        return false;
+    }
+    return true;
+}
+
+void load_user_preferences()
+{
+    wchar_t app_data[MAX_PATH]{};
+    const DWORD app_data_length = GetEnvironmentVariableW(
+        L"APPDATA", app_data, static_cast<DWORD>(std::size(app_data)));
+    if (app_data_length == 0 || app_data_length >= std::size(app_data))
+    {
+        MessageBoxW(nullptr,
+            L"Не удалось определить папку пользовательских настроек.",
+            L"Bonderium", MB_OK | MB_ICONERROR);
+        return;
+    }
+    user_settings_file =
+        std::filesystem::path(app_data) / L"Bonderium" / L"settings.ini";
+
+    if (GetFileAttributesW(user_settings_file.c_str()) ==
+        INVALID_FILE_ATTRIBUTES)
+    {
+        load_legacy_language_preference();
+        return;
+    }
+
+    int value = 0;
+    if (read_setting_integer(L"Appearance", L"VisualStyle", value) &&
+        value >= 0 && value < static_cast<int>(std::size(visual_palettes)))
+    {
+        visual_style = static_cast<VisualStyle>(value);
+    }
+    read_setting_bool(L"Appearance", L"English", english_language);
+    if (read_setting_integer(L"Appearance", L"GraphicsQuality", value) &&
+        value >= static_cast<int>(GraphicsQuality::performance) &&
+        value <= static_cast<int>(GraphicsQuality::quality))
+    {
+        graphics_quality = static_cast<GraphicsQuality>(value);
+    }
+    read_setting_bool(L"Appearance", L"GridVisible", grid_visible);
+    read_setting_bool(L"Appearance", L"FpsOverlay", fps_overlay_visible);
+    read_setting_bool(L"Appearance", L"ToolbarVisible", toolbar_visible);
+    read_setting_bool(L"Appearance", L"FooterVisible", footer_visible);
+    read_setting_bool(L"Appearance", L"ToolsPanelVisible",
+        tools_panel_visible);
+    double double_value = 0.0;
+    if (read_setting_double(L"Appearance", L"TimeFlowFactor", double_value) &&
+        double_value >= minimum_time_flow_factor &&
+        double_value <= maximum_time_flow_factor)
+    {
+        time_flow_factor = double_value;
+    }
+    std::uint64_t unsigned_value = 0;
+    if (read_setting_unsigned(L"Appearance", L"RamBudgetBytes",
+            unsigned_value) &&
+        unsigned_value <= 64ULL * 1024 * 1024 * 1024)
+    {
+        ram_budget_bytes = unsigned_value;
+    }
+    if (read_setting_integer(L"Appearance", L"WorkspacePage", value) &&
+        value >= static_cast<int>(WorkspacePage::objects) &&
+        value <= static_cast<int>(WorkspacePage::experiments))
+    {
+        workspace_page = static_cast<WorkspacePage>(value);
+    }
+
+    const simulation::Config defaults = simulation_engine.config();
+    simulation::Config& config = simulation_engine.config();
+    read_setting_double(L"Simulation", L"TimeStep", config.time_step);
+    read_setting_double(L"Simulation", L"Cutoff", config.cutoff);
+    read_setting_double(L"Simulation", L"NeighborSkin", config.neighbor_skin);
+    read_setting_double(L"Simulation", L"TargetTemperature",
+        config.target_temperature);
+    read_setting_double(L"Simulation", L"ThermostatRate",
+        config.thermostat_rate);
+    read_setting_double(L"Simulation", L"GravityZ", config.gravity_z);
+    read_setting_double(L"Simulation", L"CoulombConstant",
+        config.coulomb_constant);
+    read_setting_double(L"Simulation", L"BarnesHutTheta",
+        config.barnes_hut_theta);
+    read_setting_double(L"Simulation", L"WallStiffness",
+        config.wall_stiffness);
+    read_setting_double(L"Simulation", L"BoundaryMin",
+        config.boundary_min);
+    read_setting_double(L"Simulation", L"BoundaryMax",
+        config.boundary_max);
+    read_setting_double(L"Simulation", L"Restitution", config.restitution);
+    read_setting_double(L"Simulation", L"MaximumSpeed",
+        config.maximum_speed);
+    read_setting_bool(L"Simulation", L"TwoDimensional",
+        config.two_dimensional);
+    if (read_setting_integer(L"Simulation", L"Integrator", value) &&
+        value >= static_cast<int>(simulation::Integrator::velocity_verlet) &&
+        value <= static_cast<int>(simulation::Integrator::kick_drift_kick))
+    {
+        config.integrator = static_cast<simulation::Integrator>(value);
+    }
+    if (read_setting_integer(L"Simulation", L"Thermostat", value) &&
+        value >= static_cast<int>(simulation::Thermostat::none) &&
+        value <= static_cast<int>(
+            simulation::Thermostat::acceleration_damping))
+    {
+        config.thermostat = static_cast<simulation::Thermostat>(value);
+    }
+    if (read_setting_integer(L"Simulation", L"BoundaryMode", value) &&
+        value >= static_cast<int>(simulation::BoundaryMode::none) &&
+        value <= static_cast<int>(simulation::BoundaryMode::periodic))
+    {
+        config.boundary_mode = static_cast<simulation::BoundaryMode>(value);
+    }
+    if (read_setting_integer(L"Simulation", L"CoulombSolver", value) &&
+        value >= static_cast<int>(simulation::CoulombSolver::direct) &&
+        value <= static_cast<int>(simulation::CoulombSolver::barnes_hut))
+    {
+        config.coulomb_solver = static_cast<simulation::CoulombSolver>(value);
+    }
+
+    std::string validation_error;
+    if (!simulation_engine.refresh_state(validation_error))
+    {
+        config = defaults;
+        simulation_engine.invalidate_forces();
+        MessageBoxW(nullptr,
+            L"Файл настроек содержит несовместимые параметры симуляции. "
+            L"Загружены значения по умолчанию.",
+            L"Bonderium", MB_OK | MB_ICONWARNING);
+    }
 }
 HWND calculator_window = nullptr;
 HWND calculator_formula_combo = nullptr;
@@ -884,7 +1177,8 @@ bool configure_particle_element(std::size_t particle_index,
 
 int scene_width(const RECT& client_area)
 {
-    return (std::max)(1, static_cast<int>(client_area.right - client_area.left));
+    return (std::max)(1, static_cast<int>(
+        client_area.right - client_area.left));
 }
 
 void apply_visual_style(VisualStyle style)
@@ -938,15 +1232,18 @@ RECT scene_area(const RECT& client_area)
         (!separate_interface_windows && toolbar_visible ? toolbar_height : 0);
     const int bottom = (std::max)(top,
         static_cast<int>(client_area.bottom) -
-            (!separate_interface_windows && footer_visible ? footer_height : 0));
+            (separate_interface_windows ? 0 : status_bar_height +
+                (footer_visible ? footer_height : 0)));
     if (separate_interface_windows)
     {
         return RECT{client_area.left, top, client_area.right, bottom};
     }
     const int left = (std::min)(client_area.right,
-        client_area.left + workspace_rail_width +
+        client_area.left + workspace_rail_width);
+    const int right = (std::max)(left,
+        static_cast<int>(client_area.right) -
             (tools_panel_visible ? tools_panel_width : 0));
-    return RECT{left, top, client_area.right, bottom};
+    return RECT{left, top, right, bottom};
 }
 
 RECT toolbar_area(const RECT& client_area)
@@ -957,36 +1254,85 @@ RECT toolbar_area(const RECT& client_area)
 
 RECT footer_area(const RECT& client_area)
 {
+    const int right = (std::max)(
+        client_area.left + workspace_rail_width,
+        client_area.right - (tools_panel_visible ? tools_panel_width : 0));
+    return RECT{
+        client_area.left + workspace_rail_width,
+        client_area.bottom - status_bar_height - footer_height,
+        right,
+        client_area.bottom - status_bar_height};
+}
+
+RECT status_bar_area(const RECT& client_area)
+{
     return RECT{client_area.left,
-        client_area.bottom - footer_height,
+        client_area.bottom - status_bar_height,
         client_area.right, client_area.bottom};
 }
 
 RECT tools_panel_area(const RECT& client_area)
 {
-    if (!separate_interface_windows)
-    {
-        return RECT{
-            client_area.left + workspace_rail_width,
-            client_area.top + (toolbar_visible ? toolbar_height : 0),
-            (std::min)(client_area.right,
-                client_area.left + workspace_rail_width + tools_panel_width),
-            client_area.bottom -
-                (!separate_interface_windows && footer_visible
-                    ? footer_height : 0)};
-    }
     return RECT{
         client_area.right - tools_panel_width,
         client_area.top + (toolbar_visible ? toolbar_height : 0),
         client_area.right,
-        client_area.bottom - (footer_visible ? footer_height : 0)};
+        client_area.bottom -
+            (separate_interface_windows ? 0 : status_bar_height)};
 }
 
 RECT tools_panel_button_area(const RECT& client_area, int row)
 {
     const RECT panel = tools_panel_area(client_area);
+    if (workspace_page == WorkspacePage::objects)
+    {
+        const int card_top = panel.top + 52;
+        const int half_gap = 8;
+        const int half_width = (panel.right - panel.left - 32 - half_gap) / 2;
+        const int left = panel.left + 16;
+        const int right = left + half_width + half_gap;
+        int top = 0;
+        int button_height = 32;
+        bool half_width_button = false;
+        switch (row)
+        {
+        case 0: top = card_top + 27; break;
+        case 1: top = card_top + 65; half_width_button = true; break;
+        case 5: top = card_top + 65; half_width_button = true; break;
+        case 2: top = card_top + 139; break;
+        case 3: top = card_top + 177; half_width_button = true; break;
+        case 4: top = card_top + 177; half_width_button = true; break;
+        case 12: top = card_top + 215; half_width_button = true; break;
+        case 13: top = card_top + 215; half_width_button = true; break;
+        case 6: top = card_top + 294; half_width_button = true; break;
+        case 7: top = card_top + 294; half_width_button = true; break;
+        case 8: top = card_top + 332; break;
+        case 9: top = card_top + 412; half_width_button = true; break;
+        case 10: top = card_top + 412; half_width_button = true; break;
+        case 14: top = card_top + 450; half_width_button = true; break;
+        case 15: top = card_top + 450; half_width_button = true; break;
+        case 16: top = card_top + 530; break;
+        default: return RECT{};
+        }
+        if (row == 2)
+        {
+            button_height = 36;
+        }
+        const bool right_column = row == 5 || row == 4 || row == 13 ||
+            row == 7 || row == 10 || row == 15;
+        const int button_left = half_width_button && right_column
+            ? right : left;
+        const int button_right = half_width_button
+            ? button_left + half_width : panel.right - 16;
+        return RECT{button_left, top, button_right, top + button_height};
+    }
+    if (workspace_page == WorkspacePage::thermodynamics)
+    {
+        const int top = panel.top + 408 + row * 38;
+        return RECT{panel.left + 12, top, panel.right - 12, top + 32};
+    }
     const int row_spacing =
-        workspace_page == WorkspacePage::objects ? 31 : 36;
+        36;
     const int top = panel.top + 48 + row * row_spacing;
     return RECT{panel.left + 12, top, panel.right - 12, top + 30};
 }
@@ -1000,21 +1346,25 @@ bool rectangles_intersect(const RECT& first, const RECT& second)
 RECT molecule_tool_area(const RECT& client_area)
 {
     return RECT{
-        client_area.left + 260, client_area.top + 12,
-        client_area.left + 304, client_area.top + 50};
+        client_area.left + 252, client_area.top + 20,
+        client_area.left + 358, client_area.top + 62};
 }
 
 RECT simulation_tool_area(const RECT& client_area)
 {
-        return RECT{
-            client_area.left + 320, client_area.top + 12,
-            client_area.left + 364, client_area.top + 50};
+    return RECT{
+        client_area.left + 370, client_area.top + 20,
+        client_area.left + 474, client_area.top + 62};
 }
 
 RECT time_flow_slider_area(const RECT& client_area)
 {
-    return RECT{client_area.left + 390, client_area.top + 8,
-        client_area.left + 560, client_area.top + 54};
+    const int left = client_area.left + 496;
+    const int right = (std::min)(left + 192,
+        (std::max)(left + 88,
+            static_cast<int>(client_area.right) - 344));
+    return RECT{left, client_area.top + 16,
+        right, client_area.top + 64};
 }
 
 void set_time_flow_from_pointer(HWND window, POINT position)
@@ -1038,44 +1388,34 @@ void set_time_flow_from_pointer(HWND window, POINT position)
 
 RECT graphics_tool_area(const RECT& client_area)
 {
-    return RECT{
-        client_area.left + 580, client_area.top + 12,
-        client_area.left + 624, client_area.top + 50};
+    return RECT{client_area.right - 70, client_area.top + 20,
+        client_area.right - 16, client_area.top + 62};
 }
 
-RECT interaction_tool_area(const RECT& client_area)
+RECT save_project_tool_area(const RECT& client_area)
 {
-        return RECT{
-            client_area.left + interaction_tool_left,
-            client_area.top + interaction_tool_top,
-            client_area.left + interaction_tool_left + interaction_tool_width,
-            client_area.top + interaction_tool_top + interaction_tool_height};
-}
-
-RECT auto_config_tool_area(const RECT& client_area)
-{
-            return RECT{
-                client_area.left + auto_config_tool_left,
-                client_area.top + auto_config_tool_top,
-                client_area.left + auto_config_tool_left + auto_config_tool_width,
-                client_area.top + auto_config_tool_top + auto_config_tool_height};
-}
-
-RECT restart_tool_area(const RECT& client_area)
-{
-            return RECT{
-                client_area.left + restart_tool_left,
-                client_area.top + restart_tool_top,
-                client_area.left + restart_tool_left + restart_tool_width,
-                client_area.top + restart_tool_top + restart_tool_height};
+    const RECT settings = graphics_tool_area(client_area);
+    return RECT{settings.left - 130, client_area.top + 20,
+        settings.left - 12, client_area.top + 62};
 }
 
 RECT workspace_category_area(const RECT& client_area, WorkspacePage page)
 {
-    const int page_index = static_cast<int>(page) - 1;
-    const int top = client_area.top + toolbar_height + 22 + page_index * 52;
-    return RECT{client_area.left + 10, top,
-        client_area.left + workspace_rail_width - 10, top + 40};
+    int page_index = -1;
+    switch (page)
+    {
+    case WorkspacePage::objects: page_index = 0; break;
+    case WorkspacePage::dynamics: page_index = 1; break;
+    case WorkspacePage::experiments: page_index = 2; break;
+    case WorkspacePage::thermodynamics: page_index = 3; break;
+    case WorkspacePage::model_info: page_index = 4; break;
+    case WorkspacePage::settings: page_index = 5; break;
+    default: return RECT{};
+    }
+    const int top = client_area.top +
+        (toolbar_visible ? toolbar_height : 0) + 10 + page_index * 78;
+    return RECT{client_area.left + 8, top,
+        client_area.left + workspace_rail_width - 8, top + 66};
 }
 
 RECT molecule_tool_area(const RECT& client_area);
@@ -1085,10 +1425,9 @@ RECT graphics_tool_area(const RECT& client_area);
 int hovered_ui_target(const RECT& client_area, POINT position)
 {
     const WorkspacePage pages[]{
-        WorkspacePage::objects, WorkspacePage::thermodynamics,
-        WorkspacePage::dynamics, WorkspacePage::model_info,
-        WorkspacePage::settings, WorkspacePage::experiments,
-        WorkspacePage::calculator};
+        WorkspacePage::objects, WorkspacePage::dynamics,
+        WorkspacePage::experiments, WorkspacePage::thermodynamics,
+        WorkspacePage::model_info, WorkspacePage::settings};
     for (std::size_t index = 0; index < std::size(pages); ++index)
     {
         const RECT button = workspace_category_area(client_area, pages[index]);
@@ -1100,6 +1439,7 @@ int hovered_ui_target(const RECT& client_area, POINT position)
     const RECT buttons[]{
         molecule_tool_area(client_area),
         simulation_tool_area(client_area),
+        save_project_tool_area(client_area),
         graphics_tool_area(client_area)};
     for (std::size_t index = 0; index < std::size(buttons); ++index)
     {
@@ -1157,87 +1497,68 @@ void update_button_hover(HWND window, const RECT& client_area, POINT position)
     const bool interface_window =
         (window == main_window && !separate_interface_windows) ||
         (window == detached_interface_window && separate_interface_windows);
+    const POINT previous_position = workspace_pointer_position;
+    const int old_target = interface_window
+        ? hovered_ui_target(client_area, previous_position) : -1;
     if (interface_window)
     {
         workspace_pointer_position = position;
     }
-    if (button_help_visible && button_help_window == window)
+    if (button_help_candidate_window == window)
     {
-        RECT target_client{};
-        GetClientRect(window, &target_client);
-        const RECT help_bounds =
-            button_help_bounds(target_client, button_help_anchor);
-        if (PtInRect(&help_bounds, position))
-        {
-            return;
-        }
-    }
-
-    RECT new_anchor{};
-    std::wstring new_text;
-    const bool found = interface_button_help(
-        window, client_area, position, new_anchor, new_text);
-    if (found)
-    {
-        const wchar_t* translated = translate_ui_text(new_text.c_str());
-        if (translated != new_text.c_str())
-        {
-            new_text = translated;
-        }
-    }
-    const bool same_candidate = found &&
-        button_help_candidate_window == window &&
-        button_help_candidate_text == new_text;
-    if (same_candidate)
-    {
-        return;
-    }
-
-    if (button_help_candidate_window != nullptr &&
-        (button_help_candidate_window == window || found))
-    {
-        KillTimer(button_help_candidate_window, button_help_timer_id);
+        KillTimer(window, button_help_timer_id);
         button_help_candidate_window = nullptr;
         button_help_candidate_text.clear();
     }
-
-    if (button_help_visible &&
-        (button_help_window == window || found))
+    if (button_help_visible && button_help_window == window)
     {
-        invalidate_button_help(
-            button_help_window, client_area, button_help_anchor);
+        invalidate_button_help(window, client_area, button_help_anchor);
         button_help_visible = false;
         button_help_window = nullptr;
         button_help_text.clear();
     }
-
-    if (found)
-    {
-        button_help_candidate_window = window;
-        button_help_candidate_anchor = new_anchor;
-        button_help_candidate_text = std::move(new_text);
-        if (SetTimer(window, button_help_timer_id,
-                button_help_delay_ms, nullptr) == 0)
+    const int new_target = interface_window
+        ? hovered_ui_target(client_area, position) : -1;
+    const auto invalidate_target = [&](int target) {
+        RECT area{};
+        if (target >= 0 && target < 6)
         {
-            button_help_candidate_window = nullptr;
-            button_help_candidate_text.clear();
-            MessageBoxW(window, L"Не удалось запустить таймер подсказки.",
-                L"Bonderium", MB_OK | MB_ICONERROR);
+            const WorkspacePage pages[]{
+                WorkspacePage::objects, WorkspacePage::dynamics,
+                WorkspacePage::experiments, WorkspacePage::thermodynamics,
+                WorkspacePage::model_info, WorkspacePage::settings};
+            area = workspace_category_area(client_area, pages[target]);
         }
+        else if (target >= 10 && target < 14)
+        {
+            const RECT buttons[]{
+                molecule_tool_area(client_area),
+                simulation_tool_area(client_area),
+                save_project_tool_area(client_area),
+                graphics_tool_area(client_area)};
+            area = buttons[target - 10];
+        }
+        if (area.right > area.left && area.bottom > area.top)
+        {
+            InvalidateRect(window, &area, FALSE);
+        }
+    };
+    if (old_target != new_target)
+    {
+        invalidate_target(old_target);
+        invalidate_target(new_target);
     }
 
-    if (interface_window)
+    if (interface_window && tools_panel_visible)
     {
-        const RECT toolbar = toolbar_area(client_area);
-        InvalidateRect(window, &toolbar, FALSE);
-        const RECT rail{client_area.left,
-            client_area.top + toolbar_height,
-            client_area.left + workspace_rail_width, client_area.bottom};
-        InvalidateRect(window, &rail, FALSE);
-        if (tools_panel_visible)
+        for (int row = 0; row < 17; ++row)
         {
-            const RECT panel = tools_panel_area(client_area);
-            InvalidateRect(window, &panel, FALSE);
+            const RECT area = tools_panel_button_area(client_area, row);
+            if ((PtInRect(&area, previous_position) != FALSE) !=
+                (PtInRect(&area, position) != FALSE))
+            {
+                InvalidateRect(window, &area, FALSE);
+            }
         }
     }
 }
@@ -1319,18 +1640,16 @@ bool interface_button_help(
         return true;
     };
     const WorkspacePage pages[]{
-        WorkspacePage::objects, WorkspacePage::thermodynamics,
-        WorkspacePage::dynamics, WorkspacePage::model_info,
-        WorkspacePage::settings, WorkspacePage::experiments,
-        WorkspacePage::calculator};
+        WorkspacePage::objects, WorkspacePage::dynamics,
+        WorkspacePage::experiments, WorkspacePage::thermodynamics,
+        WorkspacePage::model_info, WorkspacePage::settings};
     const wchar_t* page_descriptions[]{
-        L"Открывает инструменты создания, выбора и изменения молекул.",
-        L"Показывает температуру, давление и другие параметры системы.",
-        L"Позволяет настраивать интегратор, термостат, границы и силы.",
-        L"Показывает сведения о модели и её физических ограничениях.",
-        L"Меняет стиль интерфейса и графические настройки.",
-        L"Открывает таблицу элементов и инструменты для опытов.",
-        L"Открывает физический и математический калькулятор."};
+        L"Открывает сцену и инструменты работы с частицами.",
+        L"Настраивает интегратор, термостат, границы и силы.",
+        L"Открывает таблицу элементов и подготовленные образцы.",
+        L"Показывает метрики, графики и физический калькулятор.",
+        L"Сведения о модели и её физических ограничениях.",
+        L"Стиль интерфейса и параметры отображения."};
     for (std::size_t index = 0; interface_window &&
          index < std::size(pages); ++index)
     {
@@ -1345,17 +1664,13 @@ bool interface_button_help(
     const RECT toolbar_buttons[]{
         molecule_tool_area(client_area),
         simulation_tool_area(client_area),
-        graphics_tool_area(client_area),
-        interaction_tool_area(client_area),
-        auto_config_tool_area(client_area),
-        restart_tool_area(client_area)};
+        save_project_tool_area(client_area),
+        graphics_tool_area(client_area)};
     const wchar_t* toolbar_descriptions[]{
         L"Включает режим размещения нового атома в сцене.",
         L"Запускает или останавливает движение молекул.",
-        L"Открывает меню качества графики, отображения и проекта.",
-        L"Выбирает способ воздействия на молекулу во время симуляции.",
-        L"Подбирает графические настройки под характеристики компьютера.",
-        L"Перезапускает приложение; несохранённое состояние будет потеряно."};
+        L"Сохраняет текущее состояние проекта.",
+        L"Настройки графики, отображения и проекта."};
     for (std::size_t index = 0; interface_window && toolbar_visible &&
          index < std::size(toolbar_buttons); ++index)
     {
@@ -1506,7 +1821,7 @@ bool interface_button_help(
     }
 
     const RECT rail{client_area.left,
-        client_area.top + toolbar_height,
+        client_area.top + (toolbar_visible ? toolbar_height : 0),
         client_area.left + workspace_rail_width, client_area.bottom};
     if (interface_window && PtInRect(&rail, position))
     {
@@ -1551,14 +1866,14 @@ bool interface_button_help(
 
 COLORREF hovered_button_color(COLORREF base_color)
 {
-    constexpr double hover_mix = 0.28;
+    constexpr double hover_mix = 0.18;
     return RGB(
         static_cast<BYTE>(GetRValue(base_color) * (1.0 - hover_mix) +
-            GetRValue(active_surface_color) * hover_mix),
+            GetRValue(x_axis_color) * hover_mix),
         static_cast<BYTE>(GetGValue(base_color) * (1.0 - hover_mix) +
-            GetGValue(active_surface_color) * hover_mix),
+            GetGValue(x_axis_color) * hover_mix),
         static_cast<BYTE>(GetBValue(base_color) * (1.0 - hover_mix) +
-            GetBValue(active_surface_color) * hover_mix));
+            GetBValue(x_axis_color) * hover_mix));
 }
 
 bool pointer_over_button(const RECT& button)
@@ -1566,9 +1881,110 @@ bool pointer_over_button(const RECT& button)
     return PtInRect(&button, workspace_pointer_position) != FALSE;
 }
 
-void fill_rectangle(HDC device_context, const RECT& area, COLORREF color);
 void draw_line(HDC device_context, int x1, int y1, int x2, int y2,
     COLORREF color, int width = 1);
+
+void draw_button_chrome(
+    HDC context, const RECT& area, bool active, bool hovered)
+{
+    const COLORREF outline = active || hovered ? x_axis_color : border_color;
+    draw_line(context, area.left, area.top, area.right, area.top, outline);
+    draw_line(context, area.left, area.bottom - 1,
+        area.right, area.bottom - 1, border_color);
+    draw_line(context, area.left, area.top, area.left, area.bottom,
+        outline, active ? 3 : 1);
+    draw_line(context, area.right - 1, area.top,
+        area.right - 1, area.bottom, border_color);
+    if (active)
+    {
+        draw_line(context, area.left + 4, area.top + 1,
+            area.right - 4, area.top + 1, x_axis_color);
+    }
+}
+
+void start_button_ripple(HWND window, const RECT& area, POINT origin)
+{
+    if (window == nullptr || area.right <= area.left ||
+        area.bottom <= area.top)
+    {
+        return;
+    }
+
+    BOOL client_animation_enabled = TRUE;
+    if (SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0,
+            &client_animation_enabled, 0) &&
+        !client_animation_enabled)
+    {
+        return;
+    }
+
+    button_ripple.window = window;
+    button_ripple.area = area;
+    button_ripple.origin = origin;
+    button_ripple.started_at = GetTickCount64();
+    button_ripple.active = true;
+    if (SetTimer(window, button_ripple_timer_id, 16, nullptr) == 0)
+    {
+        button_ripple.active = false;
+        return;
+    }
+    InvalidateRect(window, &area, FALSE);
+}
+
+void draw_button_ripple(HDC context, const RECT& area)
+{
+    if (!button_ripple.active ||
+        area.left != button_ripple.area.left ||
+        area.top != button_ripple.area.top ||
+        area.right != button_ripple.area.right ||
+        area.bottom != button_ripple.area.bottom)
+    {
+        return;
+    }
+
+    const std::uint64_t elapsed = GetTickCount64() - button_ripple.started_at;
+    const double progress = (std::min)(1.0,
+        static_cast<double>(elapsed) / button_ripple_duration_ms);
+    const double intensity = 1.0 - progress;
+    const COLORREF color = RGB(
+        static_cast<BYTE>(GetRValue(surface_color) +
+            (GetRValue(x_axis_color) - GetRValue(surface_color)) *
+                intensity),
+        static_cast<BYTE>(GetGValue(surface_color) +
+            (GetGValue(x_axis_color) - GetGValue(surface_color)) *
+                intensity),
+        static_cast<BYTE>(GetBValue(surface_color) +
+            (GetBValue(x_axis_color) - GetBValue(surface_color)) *
+                intensity));
+    const int maximum_radius = (std::max)(
+        area.right - area.left, area.bottom - area.top);
+    const int radius = 3 + static_cast<int>(progress * maximum_radius);
+    const int saved_context = SaveDC(context);
+    if (saved_context == 0)
+    {
+        return;
+    }
+    IntersectClipRect(context, area.left + 1, area.top + 1,
+        area.right - 1, area.bottom - 1);
+    HPEN pen = CreatePen(PS_SOLID, 1, color);
+    if (pen != nullptr)
+    {
+        HGDIOBJ previous_pen = SelectObject(context, pen);
+        HGDIOBJ previous_brush =
+            SelectObject(context, GetStockObject(HOLLOW_BRUSH));
+        Ellipse(context,
+            button_ripple.origin.x - radius,
+            button_ripple.origin.y - radius,
+            button_ripple.origin.x + radius,
+            button_ripple.origin.y + radius);
+        SelectObject(context, previous_brush);
+        SelectObject(context, previous_pen);
+        DeleteObject(pen);
+    }
+    RestoreDC(context, saved_context);
+}
+
+void fill_rectangle(HDC device_context, const RECT& area, COLORREF color);
 void draw_text(HDC device_context, const wchar_t* text, RECT area,
     COLORREF color, HFONT font, UINT alignment = DT_LEFT);
 
@@ -1658,17 +2074,17 @@ const wchar_t* workspace_page_title(WorkspacePage page)
     switch (page)
     {
     case WorkspacePage::objects:
-        return localized_text(L"ОБЪЕКТЫ", L"OBJECTS");
+        return localized_text(L"СЦЕНА", L"SCENE");
     case WorkspacePage::thermodynamics:
-        return localized_text(L"ТЕРМОДИНАМИКА", L"THERMODYNAMICS");
+        return localized_text(L"АНАЛИЗ", L"ANALYSIS");
     case WorkspacePage::dynamics:
         return localized_text(L"ДИНАМИКА", L"DYNAMICS");
     case WorkspacePage::model_info:
-        return localized_text(L"О МОДЕЛИ", L"ABOUT");
+        return localized_text(L"МОДЕЛЬ", L"MODEL");
     case WorkspacePage::settings:
         return localized_text(L"НАСТРОЙКИ", L"SETTINGS");
     case WorkspacePage::experiments:
-        return localized_text(L"ЛАБОРАТОРИЯ", L"LAB");
+        return localized_text(L"ОПЫТЫ", L"EXPERIMENTS");
     case WorkspacePage::calculator:
         return localized_text(L"КАЛЬКУЛЯТОР", L"CALCULATOR");
     default: return L"";
@@ -1680,9 +2096,9 @@ const wchar_t* workspace_page_hint(WorkspacePage page)
     switch (page)
     {
     case WorkspacePage::objects:
-        return localized_text(L"Молекулы и инструменты", L"Molecules and tools");
+        return localized_text(L"Инструменты сцены", L"Scene tools");
     case WorkspacePage::thermodynamics:
-        return localized_text(L"Состояние системы", L"System state");
+        return localized_text(L"Показатели и графики", L"Metrics and charts");
     case WorkspacePage::dynamics:
         return localized_text(L"Параметры симуляции", L"Simulation settings");
     case WorkspacePage::model_info:
@@ -1690,7 +2106,7 @@ const wchar_t* workspace_page_hint(WorkspacePage page)
     case WorkspacePage::settings:
         return localized_text(L"Оформление и окно", L"Appearance and window");
     case WorkspacePage::experiments:
-        return localized_text(L"Инструменты опытов", L"Experiment tools");
+        return localized_text(L"Наборы и действия", L"Samples and actions");
     case WorkspacePage::calculator:
         return localized_text(L"Высшая математика и физика",
             L"Math and physics");
@@ -1702,27 +2118,20 @@ COLORREF hovered_button_color(COLORREF base_color);
 
 void draw_workspace_rail(HDC context, const RECT& client_area)
 {
-    RECT rail{client_area.left, client_area.top + toolbar_height,
+    RECT rail{client_area.left,
+        client_area.top + (toolbar_visible ? toolbar_height : 0),
         client_area.left + workspace_rail_width, client_area.bottom};
     fill_rectangle(context, rail, toolbar_color);
     draw_line(context, rail.right - 1, rail.top,
         rail.right - 1, rail.bottom, border_color);
     const WorkspacePage pages[]{
         WorkspacePage::objects,
-        WorkspacePage::thermodynamics,
         WorkspacePage::dynamics,
-        WorkspacePage::model_info,
-        WorkspacePage::settings,
         WorkspacePage::experiments,
-        WorkspacePage::calculator};
-    const wchar_t* labels[]{
-        localized_text(L"Объекты", L"Objects"),
-        localized_text(L"Термодинамика", L"Thermodynamics"),
-        localized_text(L"Динамика", L"Dynamics"),
-        localized_text(L"О модели", L"About"),
-        localized_text(L"Настройки", L"Settings"),
-        localized_text(L"Лаборатория", L"Lab"),
-        localized_text(L"Калькулятор", L"Calculator")};
+        WorkspacePage::thermodynamics,
+        WorkspacePage::model_info,
+        WorkspacePage::settings};
+    const int icons[]{0, 2, 6, 1, 3, 4};
     for (std::size_t index = 0; index < std::size(pages); ++index)
     {
         const RECT button = workspace_category_area(client_area, pages[index]);
@@ -1733,20 +2142,18 @@ void draw_workspace_rail(HDC context, const RECT& client_area)
             fill_rectangle(context, button,
                 active ? active_surface_color
                        : hovered_button_color(surface_color));
-            draw_line(context, button.left, button.top + 6,
-                button.left, button.bottom - 6,
-                active ? x_axis_color : border_color, active ? 3 : 1);
         }
-        draw_icon(context, button, index == 5 ? 6 : static_cast<int>(index),
+        draw_button_chrome(context, button, active, hovered);
+        draw_button_ripple(context, button);
+        const RECT icon_area{button.left + 8, button.top + 6,
+            button.right - 8, button.top + 42};
+        draw_icon(context, icon_area, icons[index],
             active ? x_axis_color : muted_text_color);
-        if (hovered)
-        {
-            RECT tooltip{button.right + 8, button.top + 7,
-                button.right + 168, button.bottom - 7};
-            fill_rectangle(context, tooltip, surface_color);
-            draw_text(context, labels[index], tooltip,
-                muted_text_color, small_font);
-        }
+        draw_text(context, workspace_page_title(pages[index]),
+            RECT{button.left + 2, button.top + 44,
+                button.right - 2, button.bottom - 4},
+            active ? x_axis_color : muted_text_color,
+            small_font, DT_CENTER | DT_VCENTER);
     }
 }
 
@@ -1794,39 +2201,33 @@ void destroy_overlay_fonts()
 
 void invalidate_simulation_ui(HWND window, bool toolbar)
 {
-        RECT client_area{};
-        GetClientRect(window, &client_area);
-        const RECT scene = scene_area(client_area);
-        InvalidateRect(window, &scene, FALSE);
-        if (footer_visible)
-        {
-            const RECT footer = footer_area(client_area);
-            InvalidateRect(window, &footer, FALSE);
-        }
-        if (toolbar && toolbar_visible)
-        {
-            const RECT molecule_button = molecule_tool_area(client_area);
-            const RECT simulation_button = simulation_tool_area(client_area);
-            const RECT interaction_button =
-                interaction_tool_area(client_area);
-            const RECT auto_button = auto_config_tool_area(client_area);
-            const RECT restart_button = restart_tool_area(client_area);
-            InvalidateRect(window, &molecule_button, FALSE);
-            InvalidateRect(window, &simulation_button, FALSE);
-            InvalidateRect(window, &interaction_button, FALSE);
-            InvalidateRect(window, &auto_button, FALSE);
-            InvalidateRect(window, &restart_button, FALSE);
-        }
-        if (tools_panel_visible)
-        {
-            const RECT tools = tools_panel_area(client_area);
-            InvalidateRect(window, &tools, FALSE);
-        }
-        if (tools_panel_visible)
-        {
-            const RECT tools = tools_panel_area(client_area);
-            InvalidateRect(window, &tools, FALSE);
-        }
+    RECT client_area{};
+    GetClientRect(window, &client_area);
+    const RECT scene = scene_area(client_area);
+    InvalidateRect(window, &scene, FALSE);
+    const RECT status = status_bar_area(client_area);
+    InvalidateRect(window, &status, FALSE);
+    if (footer_visible)
+    {
+        const RECT footer = footer_area(client_area);
+        InvalidateRect(window, &footer, FALSE);
+    }
+    if (toolbar && toolbar_visible)
+    {
+        const RECT molecule = molecule_tool_area(client_area);
+        const RECT simulation = simulation_tool_area(client_area);
+        const RECT save = save_project_tool_area(client_area);
+        const RECT settings = graphics_tool_area(client_area);
+        InvalidateRect(window, &molecule, FALSE);
+        InvalidateRect(window, &simulation, FALSE);
+        InvalidateRect(window, &save, FALSE);
+        InvalidateRect(window, &settings, FALSE);
+    }
+    if (tools_panel_visible)
+    {
+        const RECT tools = tools_panel_area(client_area);
+        InvalidateRect(window, &tools, FALSE);
+    }
 }
 
 void fill_rectangle(HDC device_context, const RECT& area, COLORREF color)
@@ -1845,6 +2246,34 @@ void draw_line(HDC device_context, int x1, int y1, int x2, int y2,
     LineTo(device_context, x2, y2);
     SelectObject(device_context, previous_pen);
     DeleteObject(pen);
+}
+
+void draw_rounded_surface(HDC device_context, const RECT& area,
+    COLORREF fill_color, COLORREF outline_color, int radius = 12)
+{
+    HBRUSH brush = CreateSolidBrush(fill_color);
+    HPEN pen = CreatePen(PS_SOLID, 1, outline_color);
+    if (brush == nullptr || pen == nullptr)
+    {
+        if (brush != nullptr)
+        {
+            DeleteObject(brush);
+        }
+        if (pen != nullptr)
+        {
+            DeleteObject(pen);
+        }
+        return;
+    }
+
+    HGDIOBJ previous_brush = SelectObject(device_context, brush);
+    HGDIOBJ previous_pen = SelectObject(device_context, pen);
+    RoundRect(device_context, area.left, area.top, area.right, area.bottom,
+        radius, radius);
+    SelectObject(device_context, previous_pen);
+    SelectObject(device_context, previous_brush);
+    DeleteObject(pen);
+    DeleteObject(brush);
 }
 
 void draw_text(HDC device_context, const wchar_t* text, RECT area,
@@ -2735,12 +3164,12 @@ void draw_toolbar(HDC device_context, const RECT& client_area, HFONT title_font,
     const int brand_center_y = toolbar.top + toolbar_height / 2;
     draw_filled_circle(device_context, workspace_rail_width / 2,
         brand_center_y, 8, active_surface_color, x_axis_color);
-    RECT title_area{workspace_rail_width + 16, toolbar.top + 8,
-        workspace_rail_width + 188, toolbar.top + 34};
+    RECT title_area{toolbar.left + 74, toolbar.top + 13,
+        toolbar.left + 226, toolbar.top + 37};
     draw_text(device_context, L"BONDERIUM", title_area,
         primary_text_color, title_font);
-    RECT subtitle_area{workspace_rail_width + 17, toolbar.top + 33,
-        workspace_rail_width + 190, toolbar.top + 52};
+    RECT subtitle_area{toolbar.left + 75, toolbar.top + 40,
+        toolbar.left + 226, toolbar.top + 58};
     draw_text(device_context,
         simulation_engine.config().two_dimensional
             ? L"2D SIMULATION" : L"3D SIMULATION",
@@ -2752,8 +3181,17 @@ void draw_toolbar(HDC device_context, const RECT& client_area, HFONT title_font,
         molecule_tool_active ? active_surface_color
             : molecule_hovered ? hovered_button_color(surface_color)
                                : surface_color);
-    draw_icon(device_context, molecule_button, 0,
-        molecule_tool_active ? x_axis_color : primary_text_color);
+    draw_button_chrome(device_context, molecule_button,
+        molecule_tool_active, molecule_hovered);
+    draw_button_ripple(device_context, molecule_button);
+    draw_text(device_context,
+        molecule_tool_active
+            ? localized_text(L"ОТМЕНА", L"CANCEL")
+            : localized_text(L"+  АТОМ", L"+  ATOM"),
+        RECT{molecule_button.left + 6, molecule_button.top + 2,
+            molecule_button.right - 6, molecule_button.bottom - 2},
+        molecule_tool_active ? x_axis_color : primary_text_color,
+        button_font, DT_CENTER | DT_VCENTER);
 
     const RECT simulation_button = simulation_tool_area(client_area);
     const bool simulation_hovered = pointer_over_button(simulation_button);
@@ -2761,8 +3199,17 @@ void draw_toolbar(HDC device_context, const RECT& client_area, HFONT title_font,
         simulation_running ? active_surface_color
             : simulation_hovered ? hovered_button_color(surface_color)
                                  : surface_color);
-    draw_icon(device_context, simulation_button, 5,
-        simulation_running ? x_axis_color : primary_text_color);
+    draw_button_chrome(device_context, simulation_button,
+        simulation_running, simulation_hovered);
+    draw_button_ripple(device_context, simulation_button);
+    draw_text(device_context,
+        simulation_running
+            ? localized_text(L"Ⅱ  ПАУЗА", L"Ⅱ  PAUSE")
+            : localized_text(L"▶  ПУСК", L"▶  RUN"),
+        RECT{simulation_button.left + 6, simulation_button.top + 2,
+            simulation_button.right - 6, simulation_button.bottom - 2},
+        simulation_running ? x_axis_color : primary_text_color,
+        button_font, DT_CENTER | DT_VCENTER);
 
     const RECT time_slider = time_flow_slider_area(client_area);
     wchar_t time_flow_label[24]{};
@@ -2789,20 +3236,42 @@ void draw_toolbar(HDC device_context, const RECT& client_area, HFONT title_font,
     draw_filled_circle(device_context, slider_x, slider_y, 5,
         primary_text_color, x_axis_color);
 
+    const RECT save_button = save_project_tool_area(client_area);
+    const int state_left = time_slider.right + 28;
+    const int state_right = (std::max)(state_left,
+        static_cast<int>(save_button.left) - 10);
+    if (state_right - state_left >= 48)
+    {
+        const COLORREF state_color =
+            simulation_running ? x_axis_color : muted_text_color;
+        draw_filled_circle(device_context, time_slider.right + 18,
+            toolbar.top + 41, 4, state_color, state_color);
+        draw_text(device_context,
+            simulation_running
+                ? localized_text(L"ЗАПУЩЕНО", L"RUNNING")
+                : localized_text(L"ПАУЗА", L"PAUSED"),
+            RECT{state_left, toolbar.top + 28, state_right, toolbar.top + 56},
+            state_color, status_font);
+    }
+
+    const bool save_hovered = pointer_over_button(save_button);
+    fill_rectangle(device_context, save_button,
+        save_hovered ? hovered_button_color(surface_color) : surface_color);
+    draw_button_chrome(device_context, save_button, false, save_hovered);
+    draw_button_ripple(device_context, save_button);
+    draw_text(device_context, localized_text(L"СОХРАНИТЬ", L"SAVE"),
+        RECT{save_button.left + 5, save_button.top,
+            save_button.right - 5, save_button.bottom},
+        primary_text_color, small_font, DT_CENTER);
+
     const RECT graphics_button = graphics_tool_area(client_area);
+    const bool graphics_hovered = pointer_over_button(graphics_button);
     fill_rectangle(device_context, graphics_button,
-        pointer_over_button(graphics_button)
+        graphics_hovered
             ? hovered_button_color(surface_color) : surface_color);
+    draw_button_chrome(device_context, graphics_button, false, graphics_hovered);
+    draw_button_ripple(device_context, graphics_button);
     draw_icon(device_context, graphics_button, 4, primary_text_color);
-
-    wchar_t molecule_count[32]{};
-    std::swprintf(molecule_count, std::size(molecule_count), L"%llu",
-        static_cast<unsigned long long>(simulation_engine.particles().size()));
-    RECT count_area{client_area.right - 104, toolbar.top + 13,
-        client_area.right - 18, toolbar.top + 49};
-    draw_text(device_context, molecule_count, count_area,
-        primary_text_color, status_font, DT_RIGHT);
-
 }
 
 void draw_footer(HDC device_context, const RECT& client_area, HFONT small_font,
@@ -2810,278 +3279,100 @@ void draw_footer(HDC device_context, const RECT& client_area, HFONT small_font,
 {
     const RECT footer = footer_area(client_area);
     fill_rectangle(device_context, footer, footer_color);
-    draw_line(device_context, client_area.left, footer.top,
-        client_area.right, footer.top, border_color);
+    draw_line(device_context, footer.left, footer.top,
+        footer.right, footer.top, border_color);
 
-    wchar_t molecule_value[24]{};
-    wchar_t charge_value[24]{};
+    wchar_t particle_value[24]{};
     wchar_t temperature_value[24]{};
     wchar_t pressure_value[24]{};
-    wchar_t density_value[24]{};
-    wchar_t kinetic_value[24]{};
-    wchar_t potential_value[24]{};
-    wchar_t total_energy_value[24]{};
-    wchar_t fps_value[24]{};
-    wchar_t steps_value[24]{};
-    wchar_t frame_time_value[24]{};
-    wchar_t physics_time_value[24]{};
-    wchar_t renderer_value[192]{};
-    wchar_t camera_value[32]{};
-    wchar_t uptime_value[24]{};
-    wchar_t memory_value[32]{};
+    wchar_t energy_value[24]{};
     const simulation::Metrics& metrics = simulation_engine.metrics();
-    std::swprintf(molecule_value, sizeof(molecule_value) / sizeof(molecule_value[0]),
+    std::swprintf(particle_value, std::size(particle_value),
         L"%llu", static_cast<unsigned long long>(
             simulation_engine.particles().size()));
-    if (selected_molecule_id > 0 &&
-        selected_molecule_id <= simulation_engine.particles().size())
-    {
-        const std::size_t selected_index =
-            static_cast<std::size_t>(selected_molecule_id - 1);
-        if (selected_index < simulation_engine.particles().size())
-        {
-            std::swprintf(charge_value,
-                sizeof(charge_value) / sizeof(charge_value[0]),
-                L"%+.1f", simulation_engine.particles()[selected_index].charge);
-        }
-        else
-        {
-            std::swprintf(charge_value,
-                sizeof(charge_value) / sizeof(charge_value[0]), L"—");
-        }
-    }
-    else
-    {
-        std::swprintf(charge_value,
-            sizeof(charge_value) / sizeof(charge_value[0]), L"—");
-    }
     std::swprintf(temperature_value,
-        sizeof(temperature_value) / sizeof(temperature_value[0]),
-        L"%.3f", metrics.temperature);
+        std::size(temperature_value), L"%.3f", metrics.temperature);
     if (metrics.pressure_available)
     {
         std::swprintf(pressure_value,
-            sizeof(pressure_value) / sizeof(pressure_value[0]),
-            L"%.3f", metrics.pressure);
-        std::swprintf(density_value,
-            sizeof(density_value) / sizeof(density_value[0]),
-            L"%.3f", metrics.number_density);
+            std::size(pressure_value), L"%.3f", metrics.pressure);
     }
     else
     {
         std::swprintf(pressure_value,
-            sizeof(pressure_value) / sizeof(pressure_value[0]), L"—");
-        std::swprintf(density_value,
-            sizeof(density_value) / sizeof(density_value[0]), L"—");
+            std::size(pressure_value), L"—");
     }
-    std::swprintf(kinetic_value,
-        sizeof(kinetic_value) / sizeof(kinetic_value[0]),
-        L"%.3f", metrics.kinetic_energy);
-    std::swprintf(potential_value,
-        sizeof(potential_value) / sizeof(potential_value[0]),
-        L"%.3f", metrics.potential_energy);
-    std::swprintf(total_energy_value,
-        sizeof(total_energy_value) / sizeof(total_energy_value[0]),
-        L"%.3f", metrics.total_energy);
-    std::swprintf(fps_value, sizeof(fps_value) / sizeof(fps_value[0]),
-        L"%.0f", telemetry.frames_per_second);
-    std::swprintf(steps_value, sizeof(steps_value) / sizeof(steps_value[0]),
-        L"%.0f", telemetry.simulation_steps_per_second);
-    if (telemetry.has_frame_sample)
-    {
-        std::swprintf(frame_time_value,
-            sizeof(frame_time_value) / sizeof(frame_time_value[0]),
-            L"%.1f ms", telemetry.frame_time_ms);
-    }
-    else
-    {
-        std::swprintf(frame_time_value,
-            sizeof(frame_time_value) / sizeof(frame_time_value[0]), L"—");
-    }
-    std::swprintf(physics_time_value,
-        sizeof(physics_time_value) / sizeof(physics_time_value[0]),
-        L"%.1f ms", telemetry.simulation_step_time_ms);
-    if (!graphics_renderer.empty())
-    {
-        MultiByteToWideChar(CP_UTF8, 0, graphics_renderer.c_str(), -1,
-            renderer_value, static_cast<int>(std::size(renderer_value)));
-    }
-    const double camera_speed = std::sqrt(dot(camera_state.velocity, camera_state.velocity));
-    std::swprintf(camera_value, sizeof(camera_value) / sizeof(camera_value[0]),
-        L"%.1f u/s", camera_speed);
-    if (process_memory_available)
-    {
-        if (ram_budget_bytes == 0)
-        {
-            std::swprintf(memory_value,
-                sizeof(memory_value) / sizeof(memory_value[0]),
-                L"%.0f MB", process_private_bytes / (1024.0 * 1024.0));
-        }
-        else
-        {
-            std::swprintf(memory_value,
-                sizeof(memory_value) / sizeof(memory_value[0]),
-                L"%.0f / %.0f MB",
-                process_private_bytes / (1024.0 * 1024.0),
-                ram_budget_bytes / (1024.0 * 1024.0));
-        }
-    }
-    else
-    {
-        std::swprintf(memory_value,
-            sizeof(memory_value) / sizeof(memory_value[0]), L"Unavailable");
-    }
-    const ULONGLONG uptime_seconds =
-        telemetry.started_at == 0 ? 0 : (GetTickCount64() - telemetry.started_at) / 1000;
-    if (uptime_seconds >= 3600)
-    {
-        std::swprintf(uptime_value,
-            sizeof(uptime_value) / sizeof(uptime_value[0]), L"%llu:%02llu:%02llu",
-            static_cast<unsigned long long>(uptime_seconds / 3600),
-            static_cast<unsigned long long>((uptime_seconds / 60) % 60),
-            static_cast<unsigned long long>(uptime_seconds % 60));
-    }
-    else
-    {
-        std::swprintf(uptime_value,
-            sizeof(uptime_value) / sizeof(uptime_value[0]), L"%02llu:%02llu",
-            static_cast<unsigned long long>(uptime_seconds / 60),
-            static_cast<unsigned long long>(uptime_seconds % 60));
-    }
+    std::swprintf(energy_value,
+        std::size(energy_value), L"%.3f", metrics.total_energy);
 
     struct Metric
     {
         const wchar_t* label;
         const wchar_t* value;
+        COLORREF color;
+        const wchar_t* unit;
     };
-    const Metric thermodynamic_metrics[]{
-        {L"MOLECULES", molecule_value},
-        {L"TEMPERATURE", temperature_value},
-        {L"PRESSURE", pressure_value},
-        {L"NUMBER DENSITY", density_value},
-        {L"KINETIC ENERGY", kinetic_value},
-        {L"POTENTIAL ENERGY", potential_value},
-        {L"TOTAL ENERGY", total_energy_value}};
-    constexpr int thermodynamic_count = static_cast<int>(
-        sizeof(thermodynamic_metrics) / sizeof(thermodynamic_metrics[0]));
-    const int thermodynamic_width =
-        scene_width(client_area) / thermodynamic_count;
-    draw_text(device_context, L"THERMODYNAMICS",
-        RECT{16, footer.top + 3, client_area.right - 16, footer.top + 17},
-        muted_text_color, small_font);
-    draw_line(device_context, client_area.right - 24, footer.top + 7,
-        client_area.right - 14, footer.top + 17, muted_text_color);
-    draw_line(device_context, client_area.right - 14, footer.top + 7,
-        client_area.right - 24, footer.top + 17, muted_text_color);
-    for (int index = 0; index < thermodynamic_count; ++index)
+    const Metric metrics_to_show[]{
+        {localized_text(L"ЧАСТИЦЫ", L"PARTICLES"),
+            particle_value, primary_text_color, L"atoms"},
+        {localized_text(L"ТЕМПЕРАТУРА", L"TEMPERATURE"),
+            temperature_value, x_axis_color, L"kT"},
+        {localized_text(L"ДАВЛЕНИЕ", L"PRESSURE"),
+            metrics.pressure_available ? pressure_value : L"—",
+            primary_text_color, L"ε/σ³"},
+        {localized_text(L"ПОЛНАЯ ЭНЕРГИЯ", L"TOTAL ENERGY"),
+            energy_value, primary_text_color, L"ε"}};
+    const int width = (std::max)(1,
+        static_cast<int>(footer.right - footer.left));
+    const int column_width = width / static_cast<int>(
+        std::size(metrics_to_show));
+    for (int index = 0; index < static_cast<int>(
+            std::size(metrics_to_show)); ++index)
     {
-        const int left = client_area.left + index * thermodynamic_width;
-        const int right = index == thermodynamic_count - 1
-            ? client_area.right
-            : left + thermodynamic_width;
-        RECT label_area{left + 4, footer.top + 17, right - 4, footer.top + 31};
-        RECT value_area{left + 4, footer.top + 30, right - 4, footer.top + 48};
-        draw_text(device_context, thermodynamic_metrics[index].label, label_area,
-            muted_text_color, small_font, DT_CENTER);
-        draw_text(device_context, thermodynamic_metrics[index].value,
-            value_area, index == 1 ? x_axis_color : primary_text_color,
-            status_font, DT_CENTER);
-        if (index > 0)
-        {
-            draw_line(device_context, left, footer.top + 20,
-                left, footer.top + 45, border_color);
-        }
-    }
-
-    draw_line(device_context, client_area.left, footer.top + 50,
-        client_area.right, footer.top + 50, border_color);
-    draw_text(device_context, L"SIMULATION",
-        RECT{16, footer.top + 52, client_area.right - 16, footer.top + 66},
-        muted_text_color, small_font);
-    const Metric runtime_metrics[]{
-        {L"FPS", fps_value},
-        {L"STEPS / SEC", steps_value},
-        {L"CHARGE", charge_value},
-        {L"FRAME TIME", frame_time_value},
-        {L"PHYSICS STEP", physics_time_value},
-        {L"CAMERA SPEED", camera_value},
-        {L"UPTIME", uptime_value},
-        {L"RAM / BUDGET", memory_value}};
-    constexpr int runtime_count = static_cast<int>(
-        sizeof(runtime_metrics) / sizeof(runtime_metrics[0]));
-    const int runtime_width = scene_width(client_area) / runtime_count;
-    for (int index = 0; index < runtime_count; ++index)
-    {
-        const int left = client_area.left + index * runtime_width;
-        const int right = index == runtime_count - 1
-            ? client_area.right
-            : left + runtime_width;
-        RECT label_area{left + 4, footer.top + 66, right - 4, footer.top + 79};
-        RECT value_area{left + 4, footer.top + 78, right - 4, footer.top + 95};
-        draw_text(device_context, runtime_metrics[index].label, label_area,
-            muted_text_color, small_font, DT_CENTER);
-        draw_text(device_context, runtime_metrics[index].value, value_area,
-            index == 0 ? x_axis_color : primary_text_color,
-            status_font, DT_CENTER);
-        if (index > 0)
-        {
-            draw_line(device_context, left, footer.top + 69,
-                left, footer.top + 92, border_color);
-        }
-    }
-    if (renderer_value[0] != L'\0')
-    {
-        draw_text(device_context, renderer_value,
-            RECT{client_area.left + 6, footer.top + 98,
-                client_area.right - 6, footer.bottom - 1},
+        const int left = footer.left + index * column_width;
+        const int right = index == 3 ? footer.right : left + column_width;
+        draw_text(device_context, metrics_to_show[index].label,
+            RECT{left + 18, footer.top + 19, right - 12, footer.top + 39},
             muted_text_color, small_font);
+        draw_text(device_context, metrics_to_show[index].value,
+            RECT{left + 18, footer.top + 44, right - 56, footer.top + 78},
+            metrics_to_show[index].color, status_font);
+        draw_text(device_context, metrics_to_show[index].unit,
+            RECT{right - 54, footer.top + 55, right - 10, footer.top + 75},
+            muted_text_color, small_font, DT_LEFT);
+        if (index > 0)
+        {
+            draw_line(device_context, left, footer.top + 16,
+                left, footer.bottom - 16, border_color);
+        }
     }
+}
 
-    draw_line(device_context, client_area.left, footer.top + 97,
-        client_area.right, footer.top + 97, border_color);
-    RECT instructions{16, footer.top + 98,
-        client_area.right - 390, footer.bottom - 1};
-    const wchar_t* hint = molecule_tool_active
-        ? L"CLICK PLACE   SHIFT+WHEEL HEIGHT   ESC CANCEL"
-        : bond_tool_active
-        ? L"CLICK TWO MOLECULES TO BOND   ESC CANCEL"
-        : molecule_dragging &&
-            interaction_tool == InteractionTool::directional_force
-        ? L"DRAG TO SET FORCE VECTOR   RELEASE TO STOP"
-        : molecule_dragging
-        ? L"SPRING FORCE ACTIVE   RELEASE TO STOP"
-        : interaction_tool != InteractionTool::select && !simulation_running
-        ? L"START SIMULATION TO APPLY MOLECULE FORCES"
-        : interaction_tool == InteractionTool::directional_force
-        ? L"SELECT MOLECULE   HOLD+DRAG TO APPLY FORCE"
-        : interaction_tool == InteractionTool::spring_drag
-        ? L"SELECT MOLECULE   DRAG WITH SPRING FORCE"
-        : L"F1 HELP   F2 PANELS   WASD/QE MOVE   RMB ORBIT   MMB PAN   WHEEL ZOOM   SPACE SIM";
-    draw_text(device_context, hint, instructions, muted_text_color, small_font);
-
-    wchar_t coordinates[3][32]{};
-    std::swprintf(coordinates[0], sizeof(coordinates[0]) / sizeof(coordinates[0][0]),
-        L"X: %.2f", camera_state.target.x);
-    std::swprintf(coordinates[1], sizeof(coordinates[1]) / sizeof(coordinates[1][0]),
-        L"Y: %.2f", camera_state.target.y);
-    std::swprintf(coordinates[2], sizeof(coordinates[2]) / sizeof(coordinates[2][0]),
-        L"Z: %.2f", camera_state.target.z);
-    RECT status_area{client_area.right - 378, footer.top + 98,
-        client_area.right - 16, footer.bottom - 1};
-    const int coordinate_width =
-        (status_area.right - status_area.left) / 3;
-    const COLORREF coordinate_colors[]{x_axis_color, y_axis_color, z_axis_color};
-    for (int index = 0; index < 3; ++index)
-    {
-        RECT coordinate_area{
-            status_area.left + index * coordinate_width,
-            status_area.top,
-            index == 2 ? status_area.right
-                       : status_area.left + (index + 1) * coordinate_width,
-            status_area.bottom};
-        draw_text(device_context, coordinates[index], coordinate_area,
-            coordinate_colors[index], status_font, DT_CENTER);
-    }
+void draw_status_bar(HDC device_context, const RECT& client_area)
+{
+    const RECT status = status_bar_area(client_area);
+    fill_rectangle(device_context, status, toolbar_color);
+    draw_line(device_context, status.left, status.top,
+        status.right, status.top, border_color);
+    draw_filled_circle(device_context, status.left + workspace_rail_width + 16,
+        status.top + status_bar_height / 2, 3,
+        simulation_running ? x_axis_color : muted_text_color,
+        simulation_running ? x_axis_color : muted_text_color);
+    draw_text(device_context,
+        simulation_running
+            ? localized_text(L"СИМУЛЯЦИЯ ЗАПУЩЕНА", L"SIMULATION RUNNING")
+            : localized_text(L"СИМУЛЯЦИЯ ПРИОСТАНОВЛЕНА", L"SIMULATION PAUSED"),
+        RECT{status.left + workspace_rail_width + 27, status.top + 4,
+            status.left + workspace_rail_width + 230, status.bottom - 4},
+        muted_text_color, small_font);
+    wchar_t performance[64]{};
+    std::swprintf(performance, std::size(performance),
+        L"%.0f FPS  ·  %.0f STEPS/S",
+        telemetry.frames_per_second, telemetry.simulation_steps_per_second);
+    draw_text(device_context, performance,
+        RECT{status.right - 260, status.top + 4,
+            status.right - 16, status.bottom - 4},
+        muted_text_color, small_font, DT_RIGHT);
 }
 
 void draw_toolbar_overlay(HDC device_context, const RECT& client_area)
@@ -3102,6 +3393,14 @@ void draw_footer_overlay(HDC device_context, const RECT& client_area)
     }
 }
 
+void draw_status_bar_overlay(HDC device_context, const RECT& client_area)
+{
+    if (small_font != nullptr)
+    {
+        draw_status_bar(device_context, client_area);
+    }
+}
+
 void draw_tools_panel_overlay(HDC device_context, const RECT& client_area)
 {
     if (!tools_panel_visible)
@@ -3110,22 +3409,40 @@ void draw_tools_panel_overlay(HDC device_context, const RECT& client_area)
     }
     const RECT panel = tools_panel_area(client_area);
     fill_rectangle(device_context, panel, toolbar_color);
-    draw_line(device_context, panel.right - 1, panel.top,
-        panel.right - 1, panel.bottom, border_color);
+    draw_line(device_context, panel.left, panel.top,
+        panel.left, panel.bottom, border_color);
     draw_line(device_context, panel.left, panel.top + 38,
         panel.right, panel.top + 38, border_color);
     draw_text(device_context,
-        workspace_page == WorkspacePage::closed
+        workspace_page == WorkspacePage::objects
+            ? localized_text(L"ИНСТРУМЕНТЫ СЦЕНЫ",
+                L"SCENE TOOLS")
+        : workspace_page == WorkspacePage::closed
             ? localized_text(L"ИНСТРУМЕНТЫ", L"TOOLS")
             : workspace_page_title(workspace_page),
-        RECT{panel.left + 16, panel.top + 10, panel.right - 48, panel.top + 30},
+        RECT{panel.left + 14, panel.top + 10, panel.right - 112, panel.top + 28},
         primary_text_color, button_font);
     if (workspace_page != WorkspacePage::closed)
     {
         draw_text(device_context, workspace_page_hint(workspace_page),
-            RECT{panel.left + 16, panel.top + 27,
-                panel.right - 40, panel.top + 38},
+            RECT{panel.left + 14, panel.top + 27,
+                panel.right - 112, panel.top + 39},
             muted_text_color, small_font);
+    }
+    if (workspace_page == WorkspacePage::objects)
+    {
+        wchar_t particle_count[20]{};
+        std::swprintf(particle_count, std::size(particle_count), L"%llu",
+            static_cast<unsigned long long>(
+                simulation_engine.particles().size()));
+        draw_rounded_surface(device_context,
+            RECT{panel.right - 100, panel.top + 5,
+                panel.right - 40, panel.top + 33},
+            surface_color, border_color, 8);
+        draw_text(device_context, particle_count,
+            RECT{panel.right - 96, panel.top + 8,
+                panel.right - 44, panel.top + 30},
+            x_axis_color, small_font, DT_CENTER | DT_VCENTER);
     }
     draw_line(device_context, panel.right - 25, panel.top + 13,
         panel.right - 13, panel.top + 25, muted_text_color);
@@ -3134,23 +3451,28 @@ void draw_tools_panel_overlay(HDC device_context, const RECT& client_area)
 
     const auto draw_tool_button = [device_context](const RECT& area,
                                       const wchar_t* label, bool active) {
+        if (area.right <= area.left || area.bottom <= area.top)
+        {
+            return;
+        }
         const bool hovered = pointer_over_button(area);
-        fill_rectangle(device_context, area,
+        const COLORREF background =
             active ? active_surface_color
                    : hovered ? hovered_button_color(surface_color)
-                             : surface_color);
-        draw_line(device_context, area.left, area.top,
-            area.right, area.top, border_color);
-        draw_line(device_context, area.left, area.bottom - 1,
-            area.right, area.bottom - 1, border_color);
-        draw_line(device_context, area.left, area.top,
-            area.left, area.bottom, border_color);
-        draw_line(device_context, area.right - 1, area.top,
-            area.right - 1, area.bottom, border_color);
+                             : surface_color;
+        draw_rounded_surface(device_context, area, background,
+            active || hovered ? x_axis_color : border_color, 9);
+        if (active)
+        {
+            draw_line(device_context, area.left + 2, area.top + 8,
+                area.left + 2, area.bottom - 8, x_axis_color, 3);
+        }
+        draw_button_ripple(device_context, area);
         draw_text(device_context, label,
-            RECT{area.left + 5, area.top, area.right - 5, area.bottom},
+            RECT{area.left + 7, area.top + 2,
+                area.right - 7, area.bottom - 2},
             active ? x_axis_color : primary_text_color,
-            small_font, DT_CENTER);
+            small_font, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
     };
     const wchar_t* style_names[]{
         localized_text(L"ГЛУБОКИЙ КОСМОС", L"DEEP SPACE"),
@@ -3204,6 +3526,12 @@ void draw_tools_panel_overlay(HDC device_context, const RECT& client_area)
                     panel.right - 12, top + 44, border_color);
             }
         }
+        draw_tool_button(tools_panel_button_area(client_area, 0),
+            localized_text(L"ГРАФИКИ И ЗАПИСЬ", L"CHARTS AND RECORDING"),
+            false);
+        draw_tool_button(tools_panel_button_area(client_area, 1),
+            localized_text(L"ФИЗИЧЕСКИЙ КАЛЬКУЛЯТОР",
+                L"PHYSICS CALCULATOR"), false);
         return;
     }
     if (workspace_page == WorkspacePage::model_info)
@@ -3352,6 +3680,34 @@ void draw_tools_panel_overlay(HDC device_context, const RECT& client_area)
         }
         return;
     }
+    const int card_top = panel.top + 52;
+    const RECT group_areas[]{
+        RECT{panel.left + 10, card_top,
+            panel.right - 10, card_top + 102},
+        RECT{panel.left + 10, card_top + 112,
+            panel.right - 10, card_top + 256},
+        RECT{panel.left + 10, card_top + 266,
+            panel.right - 10, card_top + 374},
+        RECT{panel.left + 10, card_top + 384,
+            panel.right - 10, card_top + 492},
+        RECT{panel.left + 10, card_top + 502,
+            panel.right - 10, card_top + 570}};
+    const wchar_t* group_titles[]{
+        localized_text(L"СОЗДАНИЕ", L"CREATION"),
+        localized_text(L"ВЫБОР И ДЕЙСТВИЕ", L"SELECTION & ACTION"),
+        localized_text(L"ЭКСПЕРИМЕНТ", L"EXPERIMENT"),
+        localized_text(L"ПАРАМЕТРЫ МОДЕЛИ", L"MODEL PARAMETERS"),
+        localized_text(L"ОПЕРАЦИИ", L"OPERATIONS")};
+    for (int group = 0; group < static_cast<int>(std::size(group_areas)); ++group)
+    {
+        const RECT area = group_areas[group];
+        draw_rounded_surface(device_context, area, surface_color,
+            border_color, 14);
+        draw_text(device_context, group_titles[group],
+            RECT{area.left + 12, area.top + 6,
+                area.right - 12, area.top + 23},
+            primary_text_color, button_font);
+    }
     bool has_tool_selection = false;
     bool selection_is_frozen = true;
     const auto& particles = simulation_engine.particles();
@@ -3478,8 +3834,8 @@ void draw_tools_panel_overlay(HDC device_context, const RECT& client_area)
         static_cast<unsigned long long>(selected_particles.empty() &&
                 selected_molecule_id != 0 ? 1 : selected_particles.size()));
     draw_text(device_context, selection_label,
-        RECT{panel.left + 12, panel.top + 624,
-            panel.right - 12, panel.top + 642},
+        RECT{panel.left + 12, panel.top + 642,
+            panel.right - 12, panel.top + 660},
         muted_text_color, small_font);
     if (!scenario_steps.empty())
     {
@@ -3489,8 +3845,8 @@ void draw_tools_panel_overlay(HDC device_context, const RECT& client_area)
             localized_text(L"ШАГОВ СЦЕНАРИЯ: %llu", L"SCENARIO STEPS: %llu"),
             static_cast<unsigned long long>(scenario_steps.size()));
         draw_text(device_context, scenario_label,
-            RECT{panel.left + 12, panel.top + 646,
-                panel.right - 12, panel.top + 664},
+            RECT{panel.left + 12, panel.top + 662,
+                panel.right - 12, panel.top + 680},
             muted_text_color, small_font);
     }
 }
@@ -3550,23 +3906,34 @@ void draw_empty_scene_guidance(HDC context, const RECT& client_area)
         return;
     }
 
+    const RECT scene = scene_area(client_area);
     draw_text(context,
         localized_text(L"Сцена пуста — создайте первый атом.",
             L"The scene is empty — create your first atom."),
-        RECT{client_area.left + 90, client_area.top + 100,
-            client_area.right - 20, client_area.top + 128},
+        RECT{scene.left + 24, scene.top + 42,
+            scene.right - 24, scene.top + 72},
         muted_text_color, status_font, DT_CENTER);
-    const RECT button = empty_scene_action_area(client_area);
-    fill_rectangle(context, button, surface_color);
-    draw_text(context,
-        localized_text(L"ОТКРЫТЬ ОБЪЕКТЫ", L"OPEN OBJECTS"),
-        RECT{button.left + 6, button.top, button.right - 6, button.bottom},
-        muted_text_color, small_font, DT_CENTER);
+    if (!tools_panel_visible)
+    {
+        const RECT button = empty_scene_action_area(client_area);
+        const bool hovered = pointer_over_button(button);
+        draw_rounded_surface(context, button,
+            hovered ? hovered_button_color(surface_color) : surface_color,
+            hovered ? x_axis_color : border_color, 10);
+        draw_button_ripple(context, button);
+        draw_text(context,
+            localized_text(L"ОТКРЫТЬ ИНСТРУМЕНТЫ", L"OPEN TOOLS"),
+            RECT{button.left + 6, button.top, button.right - 6, button.bottom},
+            primary_text_color, small_font, DT_CENTER | DT_VCENTER);
+    }
 }
 
-void draw_overlay(HDC device_context, const RECT& client_area)
+void draw_overlay(HDC device_context, const RECT& client_area,
+    const RECT& invalid_area)
 {
-    if (lasso_dragging && lasso_points.size() > 1)
+    const RECT scene = scene_area(client_area);
+    if (lasso_dragging && lasso_points.size() > 1 &&
+        rectangles_intersect(invalid_area, scene))
     {
         HPEN lasso_pen = CreatePen(PS_SOLID, 2, x_axis_color);
         if (lasso_pen != nullptr)
@@ -3585,47 +3952,68 @@ void draw_overlay(HDC device_context, const RECT& client_area)
     if (fps_overlay_visible && small_font != nullptr &&
         status_font != nullptr)
     {
-        const RECT scene = scene_area(client_area);
         const RECT fps_box{scene.right - 104, scene.top + 12,
             scene.right - 12, scene.top + 54};
-        fill_rectangle(device_context, fps_box, toolbar_color);
-        draw_line(device_context, fps_box.left, fps_box.top,
-            fps_box.right, fps_box.top, border_color);
-        draw_line(device_context, fps_box.left, fps_box.bottom - 1,
-            fps_box.right, fps_box.bottom - 1, border_color);
-        draw_line(device_context, fps_box.left, fps_box.top,
-            fps_box.left, fps_box.bottom, border_color);
-        draw_line(device_context, fps_box.right - 1, fps_box.top,
-            fps_box.right - 1, fps_box.bottom, border_color);
-        wchar_t fps_value[24]{};
-        std::swprintf(fps_value, std::size(fps_value), L"%.0f",
-            telemetry.frames_per_second);
-        draw_text(device_context, L"FPS",
-            RECT{fps_box.left + 8, fps_box.top + 4,
-                fps_box.left + 36, fps_box.bottom - 4},
-            muted_text_color, small_font);
-        draw_text(device_context, fps_value,
-            RECT{fps_box.left + 36, fps_box.top + 3,
-                fps_box.right - 7, fps_box.bottom - 3},
-            x_axis_color, status_font, DT_RIGHT);
+        if (rectangles_intersect(invalid_area, fps_box))
+        {
+            fill_rectangle(device_context, fps_box, toolbar_color);
+            draw_line(device_context, fps_box.left, fps_box.top,
+                fps_box.right, fps_box.top, border_color);
+            draw_line(device_context, fps_box.left, fps_box.bottom - 1,
+                fps_box.right, fps_box.bottom - 1, border_color);
+            draw_line(device_context, fps_box.left, fps_box.top,
+                fps_box.left, fps_box.bottom, border_color);
+            draw_line(device_context, fps_box.right - 1, fps_box.top,
+                fps_box.right - 1, fps_box.bottom, border_color);
+            wchar_t fps_value[24]{};
+            std::swprintf(fps_value, std::size(fps_value), L"%.0f",
+                telemetry.frames_per_second);
+            draw_text(device_context, L"FPS",
+                RECT{fps_box.left + 8, fps_box.top + 4,
+                    fps_box.left + 36, fps_box.bottom - 4},
+                muted_text_color, small_font);
+            draw_text(device_context, fps_value,
+                RECT{fps_box.left + 36, fps_box.top + 3,
+                    fps_box.right - 7, fps_box.bottom - 3},
+                x_axis_color, status_font, DT_RIGHT);
+        }
     }
     if (separate_interface_windows)
     {
         return;
     }
-    if (toolbar_visible)
+    const RECT toolbar = toolbar_area(client_area);
+    if (toolbar_visible &&
+        rectangles_intersect(invalid_area, toolbar))
     {
         draw_toolbar_overlay(device_context, client_area);
     }
     if (small_font != nullptr)
     {
-        draw_workspace_rail(device_context, client_area);
+        const RECT rail{client_area.left,
+            client_area.top + (toolbar_visible ? toolbar_height : 0),
+            client_area.left + workspace_rail_width, client_area.bottom};
+        if (rectangles_intersect(invalid_area, rail))
+        {
+            draw_workspace_rail(device_context, client_area);
+        }
     }
-    if (footer_visible)
+    const RECT footer = footer_area(client_area);
+    if (footer_visible &&
+        rectangles_intersect(invalid_area, footer))
     {
         draw_footer_overlay(device_context, client_area);
     }
-    draw_tools_panel_overlay(device_context, client_area);
+    const RECT tools = tools_panel_area(client_area);
+    if (rectangles_intersect(invalid_area, tools))
+    {
+        draw_tools_panel_overlay(device_context, client_area);
+    }
+    const RECT status = status_bar_area(client_area);
+    if (rectangles_intersect(invalid_area, status))
+    {
+        draw_status_bar_overlay(device_context, client_area);
+    }
 }
 
 bool set_window_long_checked(HWND window, int index, LONG_PTR value);
@@ -4074,6 +4462,10 @@ void restart_application(HWND window)
     {
         return;
     }
+    if (!save_user_settings(window))
+    {
+        return;
+    }
 
     wchar_t executable_path[MAX_PATH]{};
     SetLastError(ERROR_SUCCESS);
@@ -4486,6 +4878,7 @@ LRESULT CALLBACK detached_interface_procedure(
         {
             draw_footer_overlay(context, client_area);
         }
+        draw_status_bar_overlay(context, client_area);
         if (button_help_visible && button_help_window == window)
         {
             draw_button_help(context, client_area);
@@ -4528,7 +4921,7 @@ LRESULT CALLBACK detached_interface_procedure(
         GetClientRect(window, &client_area);
         const RECT toolbar = toolbar_area(client_area);
         const RECT rail{client_area.left,
-            client_area.top + toolbar_height,
+            client_area.top + (toolbar_visible ? toolbar_height : 0),
             client_area.left + workspace_rail_width,
             client_area.bottom};
         const RECT tools = tools_panel_area(client_area);
@@ -4537,12 +4930,11 @@ LRESULT CALLBACK detached_interface_procedure(
         {
             const WorkspacePage pages[]{
                 WorkspacePage::objects,
-                WorkspacePage::thermodynamics,
                 WorkspacePage::dynamics,
-                WorkspacePage::model_info,
-                WorkspacePage::settings,
                 WorkspacePage::experiments,
-                WorkspacePage::calculator};
+                WorkspacePage::thermodynamics,
+                WorkspacePage::model_info,
+                WorkspacePage::settings};
             for (const WorkspacePage page : pages)
             {
                 const RECT category = workspace_category_area(client_area, page);
@@ -4572,18 +4964,6 @@ LRESULT CALLBACK detached_interface_procedure(
         if (!on_toolbar && !on_rail && !on_tools && !on_footer)
         {
             return 0;
-        }
-        if (on_footer)
-        {
-            const RECT close_button{
-                footer.right - 34, footer.top,
-                footer.right - 4, footer.top + 24};
-            if (PtInRect(&close_button, position))
-            {
-                footer_visible = false;
-                InvalidateRect(window, nullptr, FALSE);
-                return 0;
-            }
         }
         SendMessageW(main_window, WM_LBUTTONDOWN, w_param, l_param);
         InvalidateRect(window, nullptr, FALSE);
@@ -5186,7 +5566,10 @@ void show_interaction_menu(HWND window)
 
     RECT client_area{};
     GetClientRect(window, &client_area);
-    const RECT button = interaction_tool_area(client_area);
+    const int interaction_row =
+        workspace_page == WorkspacePage::dynamics ? 0 : 2;
+    const RECT button =
+        tools_panel_button_area(client_area, interaction_row);
     POINT menu_position{button.left, button.bottom};
     ClientToScreen(window, &menu_position);
     SetForegroundWindow(window);
@@ -5741,14 +6124,7 @@ void draw_chart_window(HDC context, const RECT& client_area)
                                   const wchar_t* label, bool active) {
         fill_rectangle(context, area,
             active ? active_surface_color : surface_color);
-        draw_line(context, area.left, area.top, area.right, area.top,
-            border_color);
-        draw_line(context, area.left, area.bottom - 1,
-            area.right, area.bottom - 1, border_color);
-        draw_line(context, area.left, area.top, area.left, area.bottom,
-            border_color);
-        draw_line(context, area.right - 1, area.top,
-            area.right - 1, area.bottom, border_color);
+        draw_button_chrome(context, area, active, false);
         draw_text(context, label, area,
             active ? x_axis_color : primary_text_color,
             small_font, DT_CENTER);
@@ -9435,6 +9811,20 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
 
     if (message == WM_CREATE)
     {
+        BOOL dark_title_bar = TRUE;
+        if (FAILED(DwmSetWindowAttribute(window, 20, &dark_title_bar,
+                sizeof(dark_title_bar))))
+        {
+            DwmSetWindowAttribute(window, 19, &dark_title_bar,
+                sizeof(dark_title_bar));
+        }
+        const COLORREF caption_color = RGB(7, 7, 8);
+        const COLORREF caption_text_color = RGB(240, 235, 227);
+        DwmSetWindowAttribute(window, 35, &caption_color,
+            sizeof(caption_color));
+        DwmSetWindowAttribute(window, 36, &caption_text_color,
+            sizeof(caption_text_color));
+
         window_device_context = GetDC(window);
         if (window_device_context == nullptr)
         {
@@ -9596,21 +9986,20 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
             }
             wglMakeCurrent(nullptr, nullptr);
         }
-        else if (window_device_context == nullptr || open_gl_context == nullptr)
-        {
-            fill_rectangle(paint_context, client_area, canvas_color);
-            const wchar_t* error =
-                L"Unable to initialize the 3D graphics context.";
-            TextOutW(paint_context, 24, 24, error,
-                static_cast<int>(std::wcslen(error)));
-        }
-
         if (scene_rendered)
         {
-            draw_overlay(paint_context, client_area);
+            draw_overlay(paint_context, client_area, paint.rcPaint);
         }
         else if (!separate_interface_windows)
         {
+            if (window_device_context == nullptr || open_gl_context == nullptr)
+            {
+                fill_rectangle(paint_context, client_area, canvas_color);
+                const wchar_t* error =
+                    L"Unable to initialize the 3D graphics context.";
+                TextOutW(paint_context, 24, 24, error,
+                    static_cast<int>(std::wcslen(error)));
+            }
             if (toolbar_visible &&
                 rectangles_intersect(paint.rcPaint, toolbar_area(client_area)))
             {
@@ -9621,6 +10010,11 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
             {
                 draw_footer_overlay(paint_context, client_area);
             }
+            if (rectangles_intersect(
+                    paint.rcPaint, status_bar_area(client_area)))
+            {
+                draw_status_bar_overlay(paint_context, client_area);
+            }
             if (tools_panel_visible &&
                 rectangles_intersect(
                     paint.rcPaint, tools_panel_area(client_area)))
@@ -9629,7 +10023,8 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
             }
             if (rectangles_intersect(paint.rcPaint,
                     RECT{client_area.left,
-                        client_area.top + toolbar_height,
+                        client_area.top + (toolbar_visible
+                            ? toolbar_height : 0),
                         client_area.left + workspace_rail_width,
                         client_area.bottom}))
             {
@@ -9805,6 +10200,10 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
                         simulation::BoundaryMode::reflective;
                     break;
                 case simulation::BoundaryMode::reflective:
+                    config.boundary_mode =
+                        simulation::BoundaryMode::periodic;
+                    break;
+                case simulation::BoundaryMode::periodic:
                     config.boundary_mode = simulation::BoundaryMode::none;
                     break;
                 }
@@ -9870,9 +10269,6 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
         GetClientRect(window, &client_area);
         const RECT area = scene_area(client_area);
         const bool over_scene = PtInRect(&area, position) != FALSE;
-        const int old_hover = hovered_ui_target(
-            client_area, workspace_pointer_position);
-        const int new_hover = hovered_ui_target(client_area, position);
         update_button_hover(window, client_area, position);
         const bool scene_changed = position.x != pointer_position.x ||
             position.y != pointer_position.y || over_scene != pointer_over_scene;
@@ -9884,22 +10280,6 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
             set_simulation_running(window, false);
             return 0;
         }
-        if (old_hover != new_hover)
-        {
-            const RECT toolbar = toolbar_area(client_area);
-            const RECT rail{client_area.left,
-                client_area.top + toolbar_height,
-                client_area.left + workspace_rail_width,
-                client_area.bottom};
-            InvalidateRect(window, &toolbar, FALSE);
-            InvalidateRect(window, &rail, FALSE);
-            if (tools_panel_visible)
-            {
-                const RECT panel = tools_panel_area(client_area);
-                InvalidateRect(window, &panel, FALSE);
-            }
-        }
-
         if (orbit_dragging)
         {
             camera_state.yaw -= (position.x - drag_last_position.x) * 0.008;
@@ -9997,7 +10377,7 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
         update_button_hover(window, client_area, POINT{-1, -1});
         const RECT toolbar = toolbar_area(client_area);
         const RECT rail{client_area.left,
-            client_area.top + toolbar_height,
+            client_area.top + (toolbar_visible ? toolbar_height : 0),
             client_area.left + workspace_rail_width,
             client_area.bottom};
         InvalidateRect(window, &toolbar, FALSE);
@@ -10201,7 +10581,7 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
             static_cast<short>(HIWORD(l_param))};
         RECT client_area{};
         GetClientRect(window, &client_area);
-        if (simulation_engine.particles().empty())
+        if (simulation_engine.particles().empty() && !tools_panel_visible)
         {
             const RECT empty_scene_action =
                 empty_scene_action_area(client_area);
@@ -10217,18 +10597,18 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
         {
             const WorkspacePage pages[]{
                 WorkspacePage::objects,
-                WorkspacePage::thermodynamics,
                 WorkspacePage::dynamics,
-                WorkspacePage::model_info,
-                WorkspacePage::settings,
                 WorkspacePage::experiments,
-                WorkspacePage::calculator};
+                WorkspacePage::thermodynamics,
+                WorkspacePage::model_info,
+                WorkspacePage::settings};
             for (const WorkspacePage page : pages)
             {
                 const RECT category =
                     workspace_category_area(client_area, page);
                 if (PtInRect(&category, position))
                 {
+                    start_button_ripple(window, category, position);
                     if (page == WorkspacePage::calculator)
                     {
                         show_calculator_window(window);
@@ -10238,7 +10618,6 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
                         ? WorkspacePage::closed : page;
                     tools_panel_visible =
                         workspace_page != WorkspacePage::closed;
-                    footer_visible = false;
                     wall_tool_active = false;
                     InvalidateRect(window, nullptr, FALSE);
                     return 0;
@@ -10255,6 +10634,7 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
         }
         const RECT button_area = molecule_tool_area(client_area);
         const RECT simulation_button = simulation_tool_area(client_area);
+        const RECT save_button = save_project_tool_area(client_area);
         const RECT graphics_button = graphics_tool_area(client_area);
         const RECT tools_panel = tools_panel_area(client_area);
         const RECT tools_close{
@@ -10274,7 +10654,8 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
                 workspace_page == WorkspacePage::objects ? 17 :
                 workspace_page == WorkspacePage::settings ? 12 :
                 workspace_page == WorkspacePage::dynamics ? 7 :
-                workspace_page == WorkspacePage::experiments ? 10 : 0;
+                    workspace_page == WorkspacePage::experiments ? 10 :
+                    workspace_page == WorkspacePage::thermodynamics ? 2 : 0;
             for (int row = 0; row < row_count; ++row)
             {
                 const RECT tool_button =
@@ -10283,6 +10664,7 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
                 {
                     continue;
                 }
+                start_button_ripple(window, tool_button, position);
                 if (workspace_page == WorkspacePage::settings)
                 {
                     if (row < 5)
@@ -10325,13 +10707,7 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
                     else if (row == 11)
                     {
                         english_language = !english_language;
-                        if (!save_user_preference(
-                                L"Language", english_language ? 1 : 0))
-                        {
-                            MessageBoxW(window,
-                                L"Не удалось сохранить выбранный язык.",
-                                L"Bonderium", MB_OK | MB_ICONERROR);
-                        }
+                        save_user_settings(window);
                         refresh_calculator_language();
                         InvalidateRect(window, nullptr, FALSE);
                         if (detached_interface_window != nullptr)
@@ -10339,6 +10715,18 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
                             InvalidateRect(
                                 detached_interface_window, nullptr, FALSE);
                         }
+                    }
+                    return 0;
+                }
+                if (workspace_page == WorkspacePage::thermodynamics)
+                {
+                    if (row == 0)
+                    {
+                        show_chart_window(window);
+                    }
+                    else
+                    {
+                        show_calculator_window(window);
                     }
                     return 0;
                 }
@@ -10542,31 +10930,29 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
                 return 0;
             }
         }
-        const RECT footer = footer_area(client_area);
-        const RECT footer_close{
-            footer.right - 34, footer.top,
-            footer.right - 4, footer.top + 24};
-        if (footer_visible &&
-            PtInRect(&footer_close, position))
-        {
-            footer_visible = false;
-            InvalidateRect(window, nullptr, FALSE);
-            return 0;
-        }
         if (toolbar_visible && PtInRect(&graphics_button, position))
         {
+            start_button_ripple(window, graphics_button, position);
             SetFocus(window);
             show_graphics_menu(window);
             return 0;
         }
+        if (toolbar_visible && PtInRect(&save_button, position))
+        {
+            start_button_ripple(window, save_button, position);
+            save_project_dialog(window);
+            return 0;
+        }
         if (toolbar_visible && PtInRect(&simulation_button, position))
         {
+            start_button_ripple(window, simulation_button, position);
             SetFocus(window);
             set_simulation_running(window, !simulation_running);
             return 0;
         }
         if (toolbar_visible && PtInRect(&button_area, position))
         {
+            start_button_ripple(window, button_area, position);
             SetFocus(window);
             set_molecule_tool(window, !molecule_tool_active);
             return 0;
@@ -10707,6 +11093,29 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
         return 0;
     }
 
+    if (message == WM_TIMER && w_param == button_ripple_timer_id)
+    {
+        if (!button_ripple.active || button_ripple.window != window)
+        {
+            KillTimer(window, button_ripple_timer_id);
+            return 0;
+        }
+        const std::uint64_t elapsed =
+            GetTickCount64() - button_ripple.started_at;
+        if (elapsed >= button_ripple_duration_ms)
+        {
+            const RECT area = button_ripple.area;
+            button_ripple.active = false;
+            KillTimer(window, button_ripple_timer_id);
+            InvalidateRect(window, &area, FALSE);
+        }
+        else
+        {
+            InvalidateRect(window, &button_ripple.area, FALSE);
+        }
+        return 0;
+    }
+
     if (message == WM_TIMER && w_param == camera_timer_id)
     {
         update_camera_motion(window);
@@ -10791,7 +11200,7 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
     if (message == WM_GETMINMAXINFO)
     {
         auto* limits = reinterpret_cast<MINMAXINFO*>(l_param);
-        limits->ptMinTrackSize.x = 1100;
+        limits->ptMinTrackSize.x = 760;
         limits->ptMinTrackSize.y = 540;
         return 0;
     }
@@ -10803,6 +11212,7 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
         {
             return 0;
         }
+        save_user_settings(window);
         if (calculator_window != nullptr)
         {
             DestroyWindow(calculator_window);
@@ -10825,6 +11235,7 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
             detached_interface_window = nullptr;
         }
         KillTimer(window, camera_timer_id);
+        KillTimer(window, button_ripple_timer_id);
         KillTimer(window, telemetry_timer_id);
         KillTimer(window, simulation_timer_id);
         if (simulation_worker_handle != nullptr)
@@ -10907,15 +11318,33 @@ int WINAPI WinMain(HINSTANCE instance, HINSTANCE, LPSTR, int show_command)
         return 1;
     }
 
+    RECT work_area{};
+    int window_x = CW_USEDEFAULT;
+    int window_y = CW_USEDEFAULT;
+    int window_width = 1100;
+    int window_height = 760;
+    if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &work_area, 0))
+    {
+        const int work_width = work_area.right - work_area.left;
+        const int work_height = work_area.bottom - work_area.top;
+        if (work_width > 0 && work_height > 0)
+        {
+            window_width = (std::min)(window_width, work_width * 9 / 10);
+            window_height = (std::min)(window_height, work_height * 9 / 10);
+            window_x = work_area.left + (work_width - window_width) / 2;
+            window_y = work_area.top + (work_height - window_height) / 2;
+        }
+    }
+
     HWND window = CreateWindowExW(
         0,
         window_class_name,
         window_title,
         WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT,
-        CW_USEDEFAULT,
-        1100,
-        760,
+        window_x,
+        window_y,
+        window_width,
+        window_height,
         nullptr,
         nullptr,
         instance,
