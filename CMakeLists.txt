@@ -8,7 +8,8 @@ include(CTest)
 
 set(BONDERIUM_VERSION "${PROJECT_VERSION}" CACHE STRING "Application version")
 option(BONDERIUM_ENABLE_UPDATES "Check GitHub Releases for application updates" OFF)
-option(BONDERIUM_BUILD_BENCHMARKS "Build the simulation performance benchmark" OFF)
+option(BONDERIUM_BUILD_BENCHMARKS
+    "Build simulation performance and scientific reference probes" OFF)
 option(BONDERIUM_ENABLE_CODE_ANALYSIS "Enable MSVC static code analysis" OFF)
 
 if(BONDERIUM_ENABLE_CODE_ANALYSIS)
@@ -35,7 +36,7 @@ target_compile_definitions(Bonderium PRIVATE
     BONDERIUM_ENABLE_UPDATES=$<BOOL:${BONDERIUM_ENABLE_UPDATES}>
 )
 target_link_libraries(Bonderium PRIVATE
-    advapi32 comdlg32 psapi shell32 winhttp opengl32)
+    advapi32 comdlg32 dwmapi psapi shell32 winhttp opengl32)
 if(MINGW)
     target_link_options(Bonderium PRIVATE -static)
 endif()
@@ -102,12 +103,22 @@ if(BONDERIUM_BUILD_BENCHMARKS)
         tests/performance_benchmark.cpp
         src/simulation.cpp
     )
+    add_executable(LJTSReferenceProbe
+        tests/ljts_eos_probe.cpp
+        src/simulation.cpp
+    )
     target_compile_features(PerformanceBenchmarks PRIVATE cxx_std_20)
     target_include_directories(PerformanceBenchmarks PRIVATE src)
+    target_compile_features(LJTSReferenceProbe PRIVATE cxx_std_20)
+    target_include_directories(LJTSReferenceProbe PRIVATE src)
     if(MSVC)
         target_compile_options(PerformanceBenchmarks PRIVATE /W4 /permissive- /utf-8)
+        target_compile_options(LJTSReferenceProbe PRIVATE
+            /W4 /permissive- /utf-8)
     else()
         target_compile_options(PerformanceBenchmarks PRIVATE -Wall -Wextra -Wpedantic)
+        target_compile_options(LJTSReferenceProbe PRIVATE
+            -Wall -Wextra -Wpedantic)
     endif()
 endif()
 

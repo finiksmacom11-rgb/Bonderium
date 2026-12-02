@@ -71,7 +71,8 @@ enum class BoundaryMode
 {
     none,
     soft,
-    reflective
+    reflective,
+    periodic
 };
 
 enum class CoulombSolver
@@ -166,9 +167,11 @@ private:
     bool force_configuration_matches() const;
     double neighbor_search_radius() const;
     bool compute_forces(std::string& error);
+    bool step_single(std::string& error);
     void rebuild_neighbor_list();
     bool needs_neighbor_rebuild() const;
     void resolve_particle_collisions();
+    void wrap_periodic_positions();
     void apply_boundaries();
     void apply_walls(const std::vector<Vec3>& previous_positions);
     void apply_thermostat();
@@ -188,6 +191,9 @@ private:
     std::uint64_t transient_force_revision_ = 0;
     double neighbor_reference_cutoff_ = -1.0;
     double neighbor_reference_skin_ = -1.0;
+    double neighbor_reference_boundary_min_ = 0.0;
+    double neighbor_reference_boundary_max_ = 0.0;
+    BoundaryMode neighbor_reference_boundary_mode_ = BoundaryMode::none;
     bool charged_particles_dirty_ = true;
     bool forces_initialized_ = false;
 };

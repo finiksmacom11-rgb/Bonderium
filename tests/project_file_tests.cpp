@@ -70,6 +70,44 @@ void test_project_round_trip()
     assert(loaded.metrics().kinetic_energy > 0.0);
 }
 
+void test_periodic_boundary_mode_round_trip()
+{
+    simulation::Engine source;
+    source.config().boundary_mode = simulation::BoundaryMode::periodic;
+    source.config().boundary_min = 0.0;
+    source.config().boundary_max = 10.0;
+    source.config().cutoff = 2.5;
+    const std::size_t particle = source.add_particle({1.0, 2.0, 3.0});
+    assert(source.set_particle_properties(
+        particle, 1.0, 0.0, 1.0, 0.0, false));
+
+    std::string error;
+    assert(source.refresh_state(error));
+    std::stringstream file;
+    assert(project_file::save(file, source, error));
+    simulation::Engine loaded;
+    assert(project_file::load(file, loaded, error));
+    assert(loaded.config().boundary_mode ==
+        simulation::BoundaryMode::periodic);
+    assert(source.matches_state(loaded));
+}
+
+void test_periodic_project_rejects_unsupported_charges()
+{
+    simulation::Engine source;
+    source.config().boundary_mode = simulation::BoundaryMode::periodic;
+    source.config().boundary_min = 0.0;
+    source.config().boundary_max = 10.0;
+    const std::size_t particle = source.add_particle({1.0, 2.0, 3.0});
+    assert(source.set_particle_properties(
+        particle, 1.0, 1.0, 1.0, 0.0, false));
+
+    std::stringstream file;
+    std::string error;
+    assert(!project_file::save(file, source, error));
+    assert(!error.empty());
+}
+
 void test_invalid_project_does_not_modify_engine()
 {
     simulation::Engine original;
@@ -104,6 +142,8 @@ void test_rejects_trailing_data()
 int main()
 {
     test_project_round_trip();
+    test_periodic_boundary_mode_round_trip();
+    test_periodic_project_rejects_unsupported_charges();
     test_invalid_project_does_not_modify_engine();
     test_rejects_trailing_data();
     std::cout << "Project file tests passed.\n";
