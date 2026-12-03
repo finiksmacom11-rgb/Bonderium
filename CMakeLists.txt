@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-project(Bonderium VERSION 0.3.4 LANGUAGES CXX)
+project(Bonderium VERSION 0.3.5 LANGUAGES CXX)
 
 include(CTest)
 
