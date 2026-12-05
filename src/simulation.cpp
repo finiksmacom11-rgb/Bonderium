@@ -97,6 +97,44 @@ bool to_cell_coordinate(double position, double cell_size, std::int64_t& result)
     return true;
 }
 
+double wrap_periodic_coordinate(double coordinate, double minimum,
+    double length)
+{
+    double offset = std::fmod(coordinate - minimum, length);
+    if (offset < 0.0)
+    {
+        offset += length;
+    }
+    return minimum + offset;
+}
+
+double minimum_image_component(double displacement, double length)
+{
+    return displacement - length * std::round(displacement / length);
+}
+
+Vec3 minimum_image_displacement(Vec3 displacement, const Config& config)
+{
+    if (config.boundary_mode != BoundaryMode::periodic)
+    {
+        return displacement;
+    }
+    const double length = config.boundary_max - config.boundary_min;
+    displacement.x = minimum_image_component(displacement.x, length);
+    displacement.y = minimum_image_component(displacement.y, length);
+    if (!config.two_dimensional)
+    {
+        displacement.z = minimum_image_component(displacement.z, length);
+    }
+    return displacement;
+}
+
+std::int64_t positive_modulo(std::int64_t value, std::int64_t modulus)
+{
+    value %= modulus;
+    return value < 0 ? value + modulus : value;
+}
+
 void add_pair_force(std::vector<Particle>& particles, std::size_t first,
     std::size_t second, Vec3 force_on_first)
 {
@@ -815,6 +853,7 @@ bool Engine::refresh_state(std::string& error)
     {
         return false;
     }
+    wrap_periodic_positions();
     if (forces_initialized_ && !force_configuration_matches())
     {
         forces_initialized_ = false;
@@ -863,7 +902,9 @@ bool Engine::validate_config(std::string& error) const
         !std::isfinite(config_.restitution) ||
         config_.restitution < 0.0 || config_.restitution > 1.0 ||
         !std::isfinite(config_.maximum_speed) ||
-        config_.maximum_speed < 0.0)
+        config_.maximum_speed < 0.0 ||
+        config_.boundary_mode < BoundaryMode::none ||
+        config_.boundary_mode > BoundaryMode::periodic)
     {
         error = "One or more simulation parameters are outside their valid range.";
         return false;
@@ -884,6 +925,29 @@ bool Engine::validate_config(std::string& error) const
         {
             error = "A particle has invalid position, velocity, or physical parameters.";
             return false;
+        }
+    }
+    if (config_.boundary_mode == BoundaryMode::periodic)
+    {
+        const double length = config_.boundary_max - config_.boundary_min;
+        if (!std::isfinite(length) || length <= 0.0 ||
+            length > 1e9 || neighbor_search_radius() > length * 0.5)
+        {
+            error = "Periodic boundaries require a finite box at least twice as large as the interaction cutoff.";
+            return false;
+        }
+        if (config_.gravity_z != 0.0 || !walls_.empty())
+        {
+            error = "Periodic boundaries cannot be combined with gravity or non-periodic walls.";
+            return false;
+        }
+        for (const Particle& particle : particles_)
+        {
+            if (particle.charge != 0.0)
+            {
+                error = "Periodic electrostatics requires an Ewald solver, which is not available.";
+                return false;
+            }
         }
     }
     return true;
@@ -910,7 +974,10 @@ bool Engine::needs_neighbor_rebuild() const
     if (neighbor_reference_positions_.size() != particles_.size() ||
         neighbor_reference_positions_.empty() ||
         neighbor_reference_cutoff_ != config_.cutoff ||
-        neighbor_reference_skin_ != config_.neighbor_skin)
+        neighbor_reference_skin_ != config_.neighbor_skin ||
+        neighbor_reference_boundary_mode_ != config_.boundary_mode ||
+        neighbor_reference_boundary_min_ != config_.boundary_min ||
+        neighbor_reference_boundary_max_ != config_.boundary_max)
     {
         return true;
     }
@@ -918,9 +985,9 @@ bool Engine::needs_neighbor_rebuild() const
     {
         for (std::size_t index = 0; index < particles_.size(); ++index)
         {
-            if (particles_[index].position.x != neighbor_reference_positions_[index].x ||
-                particles_[index].position.y != neighbor_reference_positions_[index].y ||
-                particles_[index].position.z != neighbor_reference_positions_[index].z)
+            if (length_squared(minimum_image_displacement(
+                    particles_[index].position -
+                        neighbor_reference_positions_[index], config_)) != 0.0)
             {
                 return true;
             }
@@ -931,8 +998,9 @@ bool Engine::needs_neighbor_rebuild() const
         config_.neighbor_skin * config_.neighbor_skin * 0.25;
     for (std::size_t index = 0; index < particles_.size(); ++index)
     {
-        if (length_squared(particles_[index].position -
-                neighbor_reference_positions_[index]) >=
+        if (length_squared(minimum_image_displacement(
+                particles_[index].position -
+                    neighbor_reference_positions_[index], config_)) >=
             displacement_limit_squared)
         {
             return true;
@@ -963,10 +1031,16 @@ void Engine::resolve_particle_collisions()
         {
             Particle& first = particles_[pair.first];
             Particle& second = particles_[pair.second];
+            Vec3 displacement = minimum_image_displacement(
+                second.position - first.position, config_);
+            double distance_squared = length_squared(displacement);
+            if (first.epsilon > 0.0 && second.epsilon > 0.0 &&
+                distance_squared >= minimum_squared_distance)
+            {
+                continue;
+            }
             const double contact_distance =
                 0.5 * (first.sigma + second.sigma) * contact_scale;
-            Vec3 displacement = second.position - first.position;
-            double distance_squared = length_squared(displacement);
             if (distance_squared >= contact_distance * contact_distance)
             {
                 continue;
@@ -1015,6 +1089,7 @@ void Engine::resolve_particle_collisions()
         {
             break;
         }
+        wrap_periodic_positions();
     }
 }
 
@@ -1024,14 +1099,49 @@ void Engine::rebuild_neighbor_list()
     const double search_radius = neighbor_search_radius();
     const double radius = search_radius + config_.neighbor_skin;
     const double radius_squared = radius * radius;
+    const bool periodic =
+        config_.boundary_mode == BoundaryMode::periodic;
+    const double box_length = config_.boundary_max - config_.boundary_min;
+    const double cell_count_value = periodic
+        ? std::floor(box_length / radius) : 0.0;
+    constexpr double maximum_cell_count = 1'000'000'000.0;
+    const std::int64_t periodic_cell_count = periodic
+        ? static_cast<std::int64_t>((std::max)(1.0,
+            (std::min)(maximum_cell_count, cell_count_value)))
+        : 1;
+    const std::int64_t periodic_z_cell_count =
+        config_.two_dimensional ? 1 : periodic_cell_count;
+    const double periodic_cell_width =
+        periodic ? box_length / static_cast<double>(periodic_cell_count) : 1.0;
     std::unordered_map<Cell, std::vector<std::size_t>, CellHash> cells;
+    const auto cell_for_position = [&](Vec3 position, Cell& cell) {
+        if (!periodic)
+        {
+            return to_cell_coordinate(position.x, radius, cell.x) &&
+                to_cell_coordinate(position.y, radius, cell.y) &&
+                to_cell_coordinate(position.z, radius, cell.z);
+        }
+
+        const auto coordinate = [&](double value, std::int64_t count) {
+            const double wrapped = wrap_periodic_coordinate(
+                value, config_.boundary_min, box_length);
+            const double relative =
+                (wrapped - config_.boundary_min) / periodic_cell_width;
+            const double index = std::floor(relative);
+            return static_cast<std::int64_t>((std::clamp)(
+                index, 0.0, static_cast<double>(count - 1)));
+        };
+        cell.x = coordinate(position.x, periodic_cell_count);
+        cell.y = coordinate(position.y, periodic_cell_count);
+        cell.z = config_.two_dimensional
+            ? 0 : coordinate(position.z, periodic_z_cell_count);
+        return true;
+    };
     for (std::size_t index = 0; index < particles_.size(); ++index)
     {
         const Vec3 position = particles_[index].position;
         Cell cell{};
-        if (!to_cell_coordinate(position.x, radius, cell.x) ||
-            !to_cell_coordinate(position.y, radius, cell.y) ||
-            !to_cell_coordinate(position.z, radius, cell.z))
+        if (!cell_for_position(position, cell))
         {
             neighbor_reference_positions_.clear();
             return;
@@ -1053,9 +1163,7 @@ void Engine::rebuild_neighbor_list()
     {
         Cell cell{};
         const Vec3 position = particles_[index].position;
-        if (!to_cell_coordinate(position.x, radius, cell.x) ||
-            !to_cell_coordinate(position.y, radius, cell.y) ||
-            !to_cell_coordinate(position.z, radius, cell.z))
+        if (!cell_for_position(position, cell))
         {
             neighbor_reference_positions_.clear();
             return;
@@ -1070,27 +1178,65 @@ void Engine::rebuild_neighbor_list()
             neighbor_reference_positions_.clear();
             return;
         }
-        for (std::int64_t z = -1; z <= 1; ++z)
-        {
-            for (std::int64_t y = -1; y <= 1; ++y)
+        const auto append_pairs_from_cell = [&](const Cell& neighbor_cell) {
+            const auto found = cells.find(neighbor_cell);
+            if (found == cells.end())
             {
-                for (std::int64_t x = -1; x <= 1; ++x)
+                return;
+            }
+            for (const std::size_t other : found->second)
+            {
+                if (other > index &&
+                    length_squared(minimum_image_displacement(
+                        position - particles_[other].position, config_)) <=
+                        radius_squared)
                 {
-                    const auto found = cells.find(
-                        Cell{cell.x + x, cell.y + y, cell.z + z});
-                    if (found == cells.end())
+                    neighbor_pairs_.push_back(NeighborPair{index, other});
+                }
+            }
+        };
+        if (periodic)
+        {
+            std::array<Cell, 27> neighbor_cells{};
+            std::size_t neighbor_cell_count = 0;
+            for (std::int64_t z = -1; z <= 1; ++z)
+            {
+                for (std::int64_t y = -1; y <= 1; ++y)
+                {
+                    for (std::int64_t x = -1; x <= 1; ++x)
                     {
-                        continue;
-                    }
-                    for (const std::size_t other : found->second)
-                    {
-                        if (other > index &&
-                            length_squared(position - particles_[other].position) <=
-                                radius_squared)
+                        const Cell neighbor_cell{
+                            positive_modulo(cell.x + x, periodic_cell_count),
+                            positive_modulo(cell.y + y, periodic_cell_count),
+                            positive_modulo(cell.z + z,
+                                periodic_z_cell_count)};
+                        const auto end =
+                            neighbor_cells.begin() + neighbor_cell_count;
+                        if (std::find(neighbor_cells.begin(), end,
+                                neighbor_cell) == end)
                         {
-                            neighbor_pairs_.push_back(NeighborPair{
-                                index, other});
+                            neighbor_cells[neighbor_cell_count++] =
+                                neighbor_cell;
                         }
+                    }
+                }
+            }
+            for (std::size_t neighbor = 0;
+                neighbor < neighbor_cell_count; ++neighbor)
+            {
+                append_pairs_from_cell(neighbor_cells[neighbor]);
+            }
+        }
+        else
+        {
+            for (std::int64_t z = -1; z <= 1; ++z)
+            {
+                for (std::int64_t y = -1; y <= 1; ++y)
+                {
+                    for (std::int64_t x = -1; x <= 1; ++x)
+                    {
+                        append_pairs_from_cell(
+                            Cell{cell.x + x, cell.y + y, cell.z + z});
                     }
                 }
             }
@@ -1105,6 +1251,9 @@ void Engine::rebuild_neighbor_list()
     }
     neighbor_reference_cutoff_ = config_.cutoff;
     neighbor_reference_skin_ = config_.neighbor_skin;
+    neighbor_reference_boundary_min_ = config_.boundary_min;
+    neighbor_reference_boundary_max_ = config_.boundary_max;
+    neighbor_reference_boundary_mode_ = config_.boundary_mode;
     ++metrics_.neighbor_rebuilds;
 }
 
@@ -1145,7 +1294,8 @@ bool Engine::compute_forces(std::string& error)
         const double epsilon = std::sqrt(first.epsilon * second.epsilon);
         const double cutoff = (std::max)(
             config_.cutoff, sigma * contact_scale);
-        const Vec3 displacement = first.position - second.position;
+        const Vec3 displacement = minimum_image_displacement(
+            first.position - second.position, config_);
         const double distance_squared = length_squared(displacement);
         if (distance_squared < minimum_squared_distance)
         {
@@ -1166,7 +1316,16 @@ bool Engine::compute_forces(std::string& error)
         const double ratio_squared = sigma_over_distance * sigma_over_distance;
         const double ratio_six = ratio_squared * ratio_squared * ratio_squared;
         const double ratio_twelve = ratio_six * ratio_six;
-        potential_energy += 4.0 * epsilon * (ratio_twelve - ratio_six);
+        const double cutoff_sigma = sigma / cutoff;
+        const double cutoff_ratio_squared = cutoff_sigma * cutoff_sigma;
+        const double cutoff_ratio_six =
+            cutoff_ratio_squared * cutoff_ratio_squared * cutoff_ratio_squared;
+        const double cutoff_ratio_twelve =
+            cutoff_ratio_six * cutoff_ratio_six;
+        const double potential_at_cutoff =
+            4.0 * epsilon * (cutoff_ratio_twelve - cutoff_ratio_six);
+        potential_energy +=
+            4.0 * epsilon * (ratio_twelve - ratio_six) - potential_at_cutoff;
         const double force_scale =
             24.0 * epsilon * (2.0 * ratio_twelve - ratio_six) /
             distance_squared;
@@ -1261,7 +1420,8 @@ bool Engine::compute_forces(std::string& error)
                     charged_particles_[second_position];
                 const Particle& first = particles_[first_index];
                 const Particle& second = particles_[second_index];
-                const Vec3 displacement = first.position - second.position;
+                const Vec3 displacement = minimum_image_displacement(
+                    first.position - second.position, config_);
                 const double distance_squared = length_squared(displacement);
                 if (distance_squared < minimum_squared_distance)
                 {
@@ -1284,7 +1444,8 @@ bool Engine::compute_forces(std::string& error)
     {
         Particle& first = particles_[bond.first];
         Particle& second = particles_[bond.second];
-        const Vec3 displacement = first.position - second.position;
+        const Vec3 displacement = minimum_image_displacement(
+            first.position - second.position, config_);
         const double distance = std::sqrt(length_squared(displacement));
         if (distance < 1e-9)
         {
@@ -1304,8 +1465,10 @@ bool Engine::compute_forces(std::string& error)
         Particle& first = particles_[angle.first];
         Particle& center = particles_[angle.center];
         Particle& third = particles_[angle.third];
-        const Vec3 first_arm = first.position - center.position;
-        const Vec3 third_arm = third.position - center.position;
+        const Vec3 first_arm = minimum_image_displacement(
+            first.position - center.position, config_);
+        const Vec3 third_arm = minimum_image_displacement(
+            third.position - center.position, config_);
         const double first_length = std::sqrt(length_squared(first_arm));
         const double third_length = std::sqrt(length_squared(third_arm));
         if (first_length < 1e-9 || third_length < 1e-9)
@@ -1412,8 +1575,39 @@ bool Engine::compute_forces(std::string& error)
     return true;
 }
 
+void Engine::wrap_periodic_positions()
+{
+    if (config_.boundary_mode != BoundaryMode::periodic)
+    {
+        return;
+    }
+    const double length = config_.boundary_max - config_.boundary_min;
+    for (Particle& particle : particles_)
+    {
+        particle.position.x = wrap_periodic_coordinate(
+            particle.position.x, config_.boundary_min, length);
+        particle.position.y = wrap_periodic_coordinate(
+            particle.position.y, config_.boundary_min, length);
+        if (config_.two_dimensional)
+        {
+            particle.position.z = 0.0;
+            particle.velocity.z = 0.0;
+        }
+        else
+        {
+            particle.position.z = wrap_periodic_coordinate(
+                particle.position.z, config_.boundary_min, length);
+        }
+    }
+}
+
 void Engine::apply_boundaries()
 {
+    if (config_.boundary_mode == BoundaryMode::periodic)
+    {
+        wrap_periodic_positions();
+        return;
+    }
     if (config_.boundary_mode != BoundaryMode::reflective)
     {
         return;
@@ -1891,6 +2085,92 @@ bool Engine::step(std::string& error)
     {
         return false;
     }
+    if (!forces_initialized_ || !force_configuration_matches())
+    {
+        wrap_periodic_positions();
+        if (needs_neighbor_rebuild())
+        {
+            rebuild_neighbor_list();
+            if (neighbor_reference_positions_.size() != particles_.size())
+            {
+                error = "Particle coordinates exceed the supported neighbor-grid range.";
+                return false;
+            }
+        }
+        resolve_particle_collisions();
+        if (!refresh_state(error))
+        {
+            return false;
+        }
+    }
+
+    double smallest_sigma = (std::numeric_limits<double>::infinity)();
+    double maximum_displacement = 0.0;
+    for (const Particle& particle : particles_)
+    {
+        smallest_sigma = (std::min)(smallest_sigma, particle.sigma);
+        if (particle.fixed)
+        {
+            continue;
+        }
+        const double speed =
+            std::sqrt(length_squared(particle.velocity));
+        double displacement = speed * config_.time_step;
+        if (forces_initialized_)
+        {
+            const double acceleration =
+                std::sqrt(length_squared(particle.force)) / particle.mass;
+            displacement += 0.5 * acceleration *
+                config_.time_step * config_.time_step;
+        }
+        maximum_displacement =
+            (std::max)(maximum_displacement, displacement);
+    }
+
+    if (particles_.size() < 2 || !std::isfinite(smallest_sigma) ||
+        maximum_displacement <= 0.0)
+    {
+        return step_single(error);
+    }
+    constexpr double maximum_fractional_displacement = 0.1;
+    constexpr double maximum_substeps = 256.0;
+    const double substep_count = std::ceil(maximum_displacement /
+        (smallest_sigma * maximum_fractional_displacement));
+    if (substep_count <= 1.0)
+    {
+        return step_single(error);
+    }
+    if (substep_count > maximum_substeps)
+    {
+        error = "Particle motion is too fast to resolve interactions at this "
+            "time step. Reduce particle velocity or the time step.";
+        return false;
+    }
+
+    const double requested_time_step = config_.time_step;
+    const unsigned int steps = static_cast<unsigned int>(substep_count);
+    config_.time_step = requested_time_step / substep_count;
+    bool succeeded = true;
+    for (unsigned int index = 0; index < steps; ++index)
+    {
+        if (!step_single(error))
+        {
+            succeeded = false;
+            break;
+        }
+    }
+    config_.time_step = requested_time_step;
+    forces_initialized_ = false;
+    return succeeded;
+}
+
+bool Engine::step_single(std::string& error)
+{
+    if (!validate_config(error))
+    {
+        return false;
+    }
+    wrap_periodic_positions();
     if (particles_.empty())
     {
         metrics_.steps = 0;

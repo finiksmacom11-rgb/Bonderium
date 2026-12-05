@@ -48,7 +48,250 @@ void test_lennard_jones_equilibrium()
     std::string error;
     assert(engine.step(error));
     assert(near(engine.particles()[first].force.x, 0.0));
-    assert(near(engine.metrics().potential_energy, -1.0));
+    assert(near(engine.metrics().potential_energy, -961.0 / 1024.0));
+}
+
+void test_lennard_jones_cutoff_is_energy_shifted()
+{
+    simulation::Engine engine;
+    engine.config().cutoff = 2.5;
+    const std::size_t first = engine.add_particle({0.0, 0.0, 0.0});
+    const std::size_t second = engine.add_particle({1.5, 0.0, 0.0});
+    assert(engine.set_particle_properties(first, 1.0, 0.0, 1.0, 1.0, true));
+    assert(engine.set_particle_properties(second, 1.0, 0.0, 1.0, 1.0, true));
+
+    std::string error;
+    assert(engine.refresh_state(error));
+    const double force = engine.particles()[first].force.x;
+    constexpr double difference_step = 1e-5;
+    assert(engine.set_position(second, {1.5 + difference_step, 0.0, 0.0}));
+    assert(engine.refresh_state(error));
+    const double positive_energy = engine.metrics().potential_energy;
+    assert(engine.set_position(second, {1.5 - difference_step, 0.0, 0.0}));
+    assert(engine.refresh_state(error));
+    const double negative_energy = engine.metrics().potential_energy;
+    const double energy_gradient =
+        (positive_energy - negative_energy) / (2.0 * difference_step);
+    assert(near(force, energy_gradient, 1e-4));
+
+    assert(engine.set_position(second, {2.5 - 1e-6, 0.0, 0.0}));
+    assert(engine.refresh_state(error));
+    assert(std::abs(engine.metrics().potential_energy) < 1e-5);
+    assert(engine.set_position(second, {2.5, 0.0, 0.0}));
+    assert(engine.refresh_state(error));
+    assert(near(engine.metrics().potential_energy, 0.0, 1e-12));
+    assert(engine.set_position(second, {2.5 + 1e-6, 0.0, 0.0}));
+    assert(engine.refresh_state(error));
+    assert(near(engine.metrics().potential_energy, 0.0, 1e-12));
+}
+
+void configure_periodic_box(simulation::Engine& engine, double cutoff = 2.5)
+{
+    engine.config().boundary_mode = simulation::BoundaryMode::periodic;
+    engine.config().boundary_min = 0.0;
+    engine.config().boundary_max = 10.0;
+    engine.config().cutoff = cutoff;
+}
+
+void test_periodic_pair_interaction_uses_minimum_image()
+{
+    simulation::Engine engine;
+    configure_periodic_box(engine);
+    const std::size_t first = engine.add_particle({0.5, 5.0, 5.0});
+    const std::size_t second = engine.add_particle({9.5, 5.0, 5.0});
+    assert(engine.set_particle_properties(first, 1.0, 0.0, 1.0, 1.0, true));
+    assert(engine.set_particle_properties(second, 1.0, 0.0, 1.0, 1.0, true));
+
+    std::string error;
+    assert(engine.refresh_state(error));
+    const double ratio = 1.0 / 2.5;
+    const double cutoff_energy =
+        4.0 * (std::pow(ratio, 12.0) - std::pow(ratio, 6.0));
+    assert(engine.metrics().neighbor_pairs == 1);
+    assert(near(engine.metrics().potential_energy, -cutoff_energy, 1e-12));
+    assert(near(engine.particles()[first].force.x, 24.0));
+    assert(near(engine.metrics().configurational_virial, 24.0));
+    assert(engine.metrics().pressure_available);
+    assert(near(engine.metrics().pressure, 0.008));
+}
+
+void test_periodic_positions_wrap_and_neighbor_cache_uses_short_path()
+{
+    simulation::Engine engine;
+    configure_periodic_box(engine, 1.0);
+    engine.config().neighbor_skin = 1.0;
+    engine.config().time_step = 0.01;
+    const std::size_t moving = engine.add_particle({9.9, 5.0, 5.0});
+    const std::size_t distant = engine.add_particle({5.0, 5.0, 5.0});
+    assert(engine.set_particle_properties(moving, 1.0, 0.0, 0.1, 0.0, false));
+    assert(engine.set_particle_properties(distant, 1.0, 0.0, 0.1, 0.0, true));
+    assert(engine.set_velocity(moving, {20.0, 0.0, 0.0}));
+
+    std::string error;
+    assert(engine.refresh_state(error));
+    const std::uint64_t initial_rebuilds = engine.metrics().neighbor_rebuilds;
+    assert(engine.set_position(moving, {0.1, 5.0, 5.0}));
+    assert(engine.refresh_state(error));
+    assert(engine.metrics().neighbor_rebuilds == initial_rebuilds);
+    assert(engine.step(error));
+    assert(near(engine.particles()[moving].position.x, 0.3));
+}
+
+void test_periodic_neighbor_cells_deduplicate_wrapped_cells()
+{
+    simulation::Engine engine;
+    configure_periodic_box(engine, 4.5);
+    engine.config().neighbor_skin = 0.0;
+    const std::size_t first = engine.add_particle({1.0, 5.0, 5.0});
+    const std::size_t second = engine.add_particle({9.0, 5.0, 5.0});
+    set_neutral_lj(engine, first);
+    set_neutral_lj(engine, second);
+
+    std::string error;
+    assert(engine.refresh_state(error));
+    assert(engine.metrics().neighbor_pairs == 1);
+}
+
+void test_periodic_neighbor_grid_matches_minimum_image_pairs()
+{
+    simulation::Engine engine;
+    configure_periodic_box(engine, 1.0);
+    engine.config().neighbor_skin = 0.05;
+    const double coordinates[]{0.5, 9.5};
+    for (const double z : coordinates)
+    {
+        for (const double y : coordinates)
+        {
+            for (const double x : coordinates)
+            {
+                const std::size_t index =
+                    engine.add_particle({x, y, z});
+                set_neutral_lj(engine, index);
+            }
+        }
+    }
+
+    std::size_t expected_pairs = 0;
+    const auto& particles = engine.particles();
+    constexpr double box_length = 10.0;
+    constexpr double search_radius =
+        1.122462048309373 + 0.05;
+    for (std::size_t first = 0; first < particles.size(); ++first)
+    {
+        for (std::size_t second = first + 1; second < particles.size(); ++second)
+        {
+            double dx = particles[first].position.x -
+                particles[second].position.x;
+            double dy = particles[first].position.y -
+                particles[second].position.y;
+            double dz = particles[first].position.z -
+                particles[second].position.z;
+            dx -= box_length * std::round(dx / box_length);
+            dy -= box_length * std::round(dy / box_length);
+            dz -= box_length * std::round(dz / box_length);
+            if (dx * dx + dy * dy + dz * dz <=
+                search_radius * search_radius)
+            {
+                ++expected_pairs;
+            }
+        }
+    }
+
+    std::string error;
+    assert(engine.refresh_state(error));
+    assert(engine.metrics().neighbor_pairs == expected_pairs);
+    assert(expected_pairs == 12);
+}
+
+void test_periodic_bonds_use_minimum_image()
+{
+    simulation::Engine engine;
+    configure_periodic_box(engine);
+    const std::size_t first = engine.add_particle({0.2, 5.0, 5.0});
+    const std::size_t second = engine.add_particle({9.8, 5.0, 5.0});
+    assert(engine.set_particle_properties(first, 1.0, 0.0, 1.0, 0.0, true));
+    assert(engine.set_particle_properties(second, 1.0, 0.0, 1.0, 0.0, true));
+
+    std::string error;
+    assert(engine.add_bond({first, second, 1.0, 10.0}, error, false));
+    assert(engine.refresh_state(error));
+    assert(near(engine.metrics().potential_energy, 1.8));
+}
+
+void test_periodic_mode_rejects_unsupported_model_combinations()
+{
+    simulation::Engine too_small;
+    configure_periodic_box(too_small, 5.1);
+    std::string error;
+    assert(!too_small.refresh_state(error));
+    assert(error.find("twice as large") != std::string::npos);
+
+    simulation::Engine charged;
+    configure_periodic_box(charged);
+    const std::size_t ion = charged.add_particle({1.0, 1.0, 1.0});
+    assert(charged.set_particle_properties(ion, 1.0, 1.0, 1.0, 0.0, false));
+    error.clear();
+    assert(!charged.refresh_state(error));
+    assert(error.find("Ewald") != std::string::npos);
+
+    simulation::Engine gravity;
+    configure_periodic_box(gravity);
+    gravity.config().gravity_z = -1.0;
+    error.clear();
+    assert(!gravity.refresh_state(error));
+    assert(error.find("gravity") != std::string::npos);
+
+    simulation::Engine walled;
+    configure_periodic_box(walled);
+    assert(walled.add_wall(
+        {{0.0, 0.0, 0.0}, {1.0, 1.0, 0.0}, false}, error));
+    error.clear();
+    assert(!walled.refresh_state(error));
+    assert(error.find("walls") != std::string::npos);
+}
+
+double nve_maximum_energy_error(double time_step, std::size_t steps)
+{
+    simulation::Engine engine;
+    configure_periodic_box(engine);
+    engine.config().time_step = time_step;
+    const std::size_t first = engine.add_particle({4.25, 5.0, 5.0});
+    const std::size_t second = engine.add_particle({5.75, 5.0, 5.0});
+    assert(engine.set_particle_properties(first, 1.0, 0.0, 1.0, 1.0, false));
+    assert(engine.set_particle_properties(second, 1.0, 0.0, 1.0, 1.0, false));
+    assert(engine.set_velocity(first, {-0.1, 0.0, 0.0}));
+    assert(engine.set_velocity(second, {0.1, 0.0, 0.0}));
+
+    std::string error;
+    assert(engine.refresh_state(error));
+    const double initial_energy = engine.metrics().total_energy;
+    double maximum_error = 0.0;
+    bool entered_lj_repulsive_region = false;
+    for (std::size_t step = 0; step < steps; ++step)
+    {
+        assert(engine.step(error));
+        const double separation = std::abs(
+            engine.particles()[second].position.x -
+            engine.particles()[first].position.x);
+        entered_lj_repulsive_region =
+            entered_lj_repulsive_region || separation < 1.122462048309373;
+        const double energy_error =
+            std::abs(engine.metrics().total_energy - initial_energy);
+        if (energy_error > maximum_error)
+        {
+            maximum_error = energy_error;
+        }
+    }
+    assert(entered_lj_repulsive_region);
+    return maximum_error;
+}
+
+void test_nve_energy_drift_decreases_with_time_step()
+{
+    const double coarse_error = nve_maximum_energy_error(0.002, 500);
+    const double fine_error = nve_maximum_energy_error(0.001, 1000);
+    assert(fine_error < coarse_error);
+    assert(fine_error < 1e-4);
 }
 
 void test_large_particle_contact_expands_neighbor_search()
@@ -64,7 +307,7 @@ void test_large_particle_contact_expands_neighbor_search()
     std::string error;
     assert(engine.step(error));
     assert(engine.metrics().neighbor_pairs == 1);
-    assert(near(engine.metrics().potential_energy, -1.0));
+    assert(near(engine.metrics().potential_energy, 0.0));
 }
 
 void test_coulomb_force_and_energy()
@@ -281,6 +524,42 @@ void test_overlapping_particles_are_resolved_without_penetration()
         displacement.y * displacement.y + displacement.z * displacement.z) >=
         std::pow(2.0, 1.0 / 6.0) - tolerance);
     assert(engine.particles()[1].velocity.x > 0.0);
+}
+
+void test_fast_lennard_jones_particles_do_not_tunnel_through_each_other()
+{
+    simulation::Engine engine;
+    engine.config().time_step = 0.01;
+    const std::size_t fixed = engine.add_particle({-1.0, 0.0, 0.0});
+    const std::size_t moving = engine.add_particle({1.0, 0.0, 0.0});
+    assert(engine.set_particle_properties(fixed, 1.0, 0.0, 1.0, 1.0, true));
+    assert(engine.set_particle_properties(moving, 1.0, 0.0, 1.0, 1.0, false));
+    assert(engine.set_velocity(moving, {-500.0, 0.0, 0.0}));
+
+    std::string error;
+    assert(engine.step(error));
+    assert(engine.particles()[moving].position.x >
+        -1.0 + 1.122462048309373);
+    assert(engine.particles()[moving].velocity.x > 0.0);
+    assert(engine.metrics().steps > 1);
+}
+
+void test_initial_lennard_jones_force_limits_overlap_on_first_step()
+{
+    simulation::Engine engine;
+    engine.config().time_step = 0.02;
+    const std::size_t fixed = engine.add_particle({0.0, 0.0, 0.0});
+    const std::size_t moving = engine.add_particle({0.7, 0.0, 0.0});
+    assert(engine.set_particle_properties(fixed, 1.0, 0.0, 1.0, 1.0, true));
+    assert(engine.set_particle_properties(moving, 1.0, 0.0, 1.0, 1.0, false));
+    assert(engine.set_velocity(moving, {-100.0, 0.0, 0.0}));
+
+    std::string error;
+    assert(engine.step(error));
+    assert(engine.particles()[moving].position.x >
+        -1.0 + 1.122462048309373);
+    assert(engine.particles()[moving].velocity.x > 0.0);
+    assert(engine.metrics().steps > 20);
 }
 
 void test_freezing_stops_motion_and_releases_applied_force()
@@ -914,6 +1193,14 @@ void test_background_step_failure_keeps_the_source_state_unchanged()
 int main()
 {
     test_lennard_jones_equilibrium();
+    test_lennard_jones_cutoff_is_energy_shifted();
+    test_periodic_pair_interaction_uses_minimum_image();
+    test_periodic_positions_wrap_and_neighbor_cache_uses_short_path();
+    test_periodic_neighbor_cells_deduplicate_wrapped_cells();
+    test_periodic_neighbor_grid_matches_minimum_image_pairs();
+    test_periodic_bonds_use_minimum_image();
+    test_periodic_mode_rejects_unsupported_model_combinations();
+    test_nve_energy_drift_decreases_with_time_step();
     test_large_particle_contact_expands_neighbor_search();
     test_coulomb_force_and_energy();
     test_coulomb_remains_long_range_and_tracks_charge_changes();
@@ -924,6 +1211,8 @@ int main()
     test_persistent_and_transient_forces_are_independent();
     test_particle_removal_reindexes_bonds_and_angles();
     test_overlapping_particles_are_resolved_without_penetration();
+    test_fast_lennard_jones_particles_do_not_tunnel_through_each_other();
+    test_initial_lennard_jones_force_limits_overlap_on_first_step();
     test_freezing_stops_motion_and_releases_applied_force();
     test_harmonic_angle();
     test_angle_force_matches_energy_gradient();
