@@ -41,7 +41,9 @@ jobs:
         run: |
           $package = Join-Path $env:RUNNER_TEMP "Bonderium-package"
           New-Item -ItemType Directory -Path $package | Out-Null
-          Copy-Item build/Release/Bonderium.exe $package
+          # MinGW single-config: exe in build/
+          $exe = if (Test-Path "build/Release/Bonderium.exe") { "build/Release/Bonderium.exe" } else { "build/Bonderium.exe" }
+          Copy-Item $exe $package
           Copy-Item install.bat, install.ps1, updater.ps1, README.md $package
           Compress-Archive -Path "$package/*" -DestinationPath Bonderium-windows-x64.zip
 
