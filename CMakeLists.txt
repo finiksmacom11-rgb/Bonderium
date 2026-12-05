@@ -2,7 +2,15 @@ cmake_minimum_required(VERSION 3.20)
 
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
-project(Bonderium VERSION 0.3.4 LANGUAGES CXX)
+# Читаем версию из version.txt (формат: X.Y.Z или X.Y.Z-beta.N)
+file(STRINGS "${CMAKE_SOURCE_DIR}/version.txt" _version_str LIMIT_COUNT 1)
+if(NOT _version_str)
+    set(_version_str "0.0.0")
+    message(WARNING "version.txt не найден или пуст, используется 0.0.0")
+endif()
+string(STRIP "${_version_str}" _version_str)
+
+project(Bonderium VERSION ${_version_str} LANGUAGES CXX)
 
 include(CTest)
 

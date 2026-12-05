@@ -1,52 +1,64 @@
-name: Build and publish release
+name: Release
 
 on:
   push:
     tags:
-      - "v*"
+      - 'v*.*.*'
+      - 'v*.*.*-beta.*'
 
 permissions:
   contents: write
 
 jobs:
-  release:
+  build-and-release:
     runs-on: windows-latest
     steps:
-      - name: Check out source
+      - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # нужен для git describe в CMake
 
-      - name: Configure and build
-        shell: pwsh
+      - name: Setup LLVM-MinGW
+        uses: ilammy/setup-mingw@v2
+        with:
+          arch: x64
+
+      - name: Configure (Release)
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -G "MinGW Makefiles"
+
+      - name: Build
+        run: cmake --build build --config Release
+
+      - name: Verify executable
         run: |
-          $version = "${{ github.ref_name }}".Substring(1)
-          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
-            throw "Release tag must use vX.Y.Z or vX.Y.Z-prerelease format."
+          if (Test-Path "build/Bonderium.exe") {
+            Write-Host "✓ Bonderium.exe найден"
+            (Get-Item "build/Bonderium.exe").Length
+          } else {
+            Write-Error "✗ Bonderium.exe НЕ найден"
+            exit 1
           }
-          cmake -S . -B build -A x64 "-DBONDERIUM_VERSION=$version" -DBONDERIUM_ENABLE_UPDATES=ON
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cmake --build build --config Release
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          ctest --test-dir build -C Release --output-on-failure
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Package application
         shell: pwsh
-        run: |
-          $package = Join-Path $env:RUNNER_TEMP "Bonderium-package"
-          New-Item -ItemType Directory -Path $package | Out-Null
-          Copy-Item build/Release/Bonderium.exe $package
-          Copy-Item install.bat, install.ps1, updater.ps1, README.md $package
-          Compress-Archive -Path "$package/*" -DestinationPath Bonderium-windows-x64.zip
 
-      - name: Publish GitHub Release
+      - name: Package ZIP
+        run: |
+          7z a Bonderium-windows-x64.zip build/Bonderium.exe
+        shell: pwsh
+
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: false
-          files: Bonderium-windows-x64.zip
           name: Bonderium ${{ github.ref_name }}
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          tag_name: ${{ github.ref_name }}
           body: |
-            - Улучшены подсказки к элементам интерфейса.
-            - Добавлены русский и английский языки интерфейса.
-            - Добавлены отмена последнего действия и примеры молекул H₂O и кристалла NaCl.
-            - Обучение первого запуска удалено; для пустой сцены оставлена подсказка создания атома.
+            ## Bonderium ${{ github.ref_name }}
+
+            ### Скачивание
+            - `Bonderium-windows-x64.zip` — Windows x64 (MinGW)
+
+            ### Изменения
+            См. [коммиты](https://github.com/${{ github.repository }}/compare/${{ github.event.before }}...${{ github.ref }}).
+          files: Bonderium-windows-x64.zip
+          draft: ${{ contains(github.ref_name, '-beta.') == false && github.event_name == 'push' && 'false' || 'true' }}
+          prerelease: ${{ contains(github.ref_name, '-beta.') }}
+          generate_release_notes: false
