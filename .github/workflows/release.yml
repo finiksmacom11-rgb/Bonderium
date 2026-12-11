@@ -17,11 +17,6 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Setup LLVM-MinGW
-        uses: ilammy/setup-mingw@v2
-        with:
-          arch: x64
-
       - name: Configure and build
         shell: pwsh
         run: |
@@ -29,7 +24,7 @@ jobs:
           if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
             throw "Release tag must use vX.Y.Z or vX.Y.Z-prerelease format."
           }
-          cmake -S . -B build -A x64 "-DBONDERIUM_VERSION=$version" -DBONDERIUM_ENABLE_UPDATES=ON -G "MinGW Makefiles"
+          cmake -S . -B build -A x64 "-DBONDERIUM_VERSION=$version" -DBONDERIUM_ENABLE_UPDATES=ON
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build --config Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
