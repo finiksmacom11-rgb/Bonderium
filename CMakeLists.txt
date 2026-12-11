@@ -35,6 +35,7 @@ add_executable(Bonderium WIN32
     src/physics_calculator.cpp
     src/project_file.cpp
     src/simulation.cpp
+    src/ui/particle_trail.cpp
     src/updater.cpp
 )
 
@@ -104,6 +105,22 @@ if(BUILD_TESTING)
             -Wall -Wextra -Wpedantic)
     endif()
     add_test(NAME PhysicsCalculatorTests COMMAND PhysicsCalculatorTests)
+
+    add_executable(ParticleTrailTests
+        tests/particle_trail_tests.cpp
+        src/ui/particle_trail.cpp
+    )
+    target_compile_features(ParticleTrailTests PRIVATE cxx_std_20)
+    target_include_directories(ParticleTrailTests PRIVATE src)
+    target_link_libraries(ParticleTrailTests PRIVATE opengl32)
+    if(MSVC)
+        target_compile_options(ParticleTrailTests PRIVATE
+            /W4 /permissive- /utf-8)
+    else()
+        target_compile_options(ParticleTrailTests PRIVATE
+            -Wall -Wextra -Wpedantic)
+    endif()
+    add_test(NAME ParticleTrailTests COMMAND ParticleTrailTests)
 endif()
 
 if(BONDERIUM_BUILD_BENCHMARKS)

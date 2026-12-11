@@ -9,6 +9,7 @@
 #include "physics_calculator.h"
 #include "project_file.h"
 #include "simulation.h"
+#include "ui/particle_trail.h"
 #include "updater.h"
 
 #include <algorithm>
@@ -435,6 +436,7 @@ struct ButtonRippleState
 };
 
 ButtonRippleState button_ripple;
+ui::ParticleTrailSystem particle_trails;
 
 const wchar_t* localized_text(
     const wchar_t* russian, const wchar_t* english)
@@ -2672,6 +2674,46 @@ void draw_walls()
     glLineWidth(1.0F);
 }
 
+COLORREF particle_display_color(const simulation::Particle& particle)
+{
+    if (particle.charge > 0.0)
+    {
+        return RGB(225, 132, 110);
+    }
+    if (particle.charge < 0.0)
+    {
+        return RGB(151, 154, 232);
+    }
+    return element_color(particle.atomic_number);
+}
+
+void draw_particle_trails()
+{
+    const std::size_t particle_count = simulation_engine.particles().size();
+    particle_trails.sync_particle_count(particle_count);
+
+    if (!particle_trails.enabled() || particle_trails.trail_count() == 0)
+    {
+        return;
+    }
+
+    ui::TrailColor colors[ui::ParticleTrailSystem::maximum_trails]{};
+    const auto& particles = simulation_engine.particles();
+    const std::size_t trail_count = particle_trails.trail_count();
+    for (std::size_t trail = 0; trail < trail_count; ++trail)
+    {
+        const std::size_t index = particle_trails.particle_index(trail);
+        if (index >= particles.size())
+        {
+            continue;
+        }
+        const COLORREF color = particle_display_color(particles[index]);
+        colors[trail] = ui::TrailColor{GetRValue(color), GetGValue(color),
+            GetBValue(color)};
+    }
+    particle_trails.draw(colors, trail_count);
+}
+
 void draw_sphere(const Vec3& center, double radius, bool preview = false,
     bool selected = false, double charge = 0.0, int atomic_number = 6,
     int detail_override = -1)
@@ -3145,6 +3187,7 @@ void render_scene(const RECT& client_area)
     draw_walls();
     draw_bonds();
     draw_molecules(client_area);
+    draw_particle_trails();
     draw_square_lattice_preview();
     draw_interaction_force();
 
@@ -3646,10 +3689,15 @@ void draw_tools_panel_overlay(HDC device_context, const RECT& client_area)
             localized_text(L"ОБРАЗЕЦ ГАЗА · 64", L"GAS SAMPLE · 64"),
             localized_text(L"ИОННАЯ ПАРА", L"ION PAIR"),
             localized_text(L"МОЛЕКУЛА ВОДЫ · H₂O", L"WATER MOLECULE · H₂O"),
-            localized_text(L"КРИСТАЛЛ · NaCl", L"CRYSTAL · NaCl")};
+            localized_text(L"КРИСТАЛЛ · NaCl", L"CRYSTAL · NaCl"),
+            particle_trails.enabled()
+                ? localized_text(L"СЛЕД ЧАСТИЦЫ: ВКЛ",
+                    L"PARTICLE TRAIL: ON")
+                : localized_text(L"СЛЕД ЧАСТИЦЫ: ВЫКЛ",
+                    L"PARTICLE TRAIL: OFF")};
         const elements::Element* element =
             elements::find(selected_element_number);
-        for (int index = 0; index < 10; ++index)
+        for (int index = 0; index < 11; ++index)
         {
             const RECT button = tools_panel_button_area(client_area, index);
             draw_tool_button(button, labels[index], false);
@@ -3665,8 +3713,8 @@ void draw_tools_panel_overlay(HDC device_context, const RECT& client_area)
                     : element->symbol,
                 element->atomic_number);
             draw_text(device_context, element_label,
-                RECT{panel.left + 12, panel.top + 352,
-                    panel.right - 12, panel.top + 374},
+                RECT{panel.left + 12, panel.top + 446,
+                    panel.right - 12, panel.top + 468},
                 element_color(element->atomic_number), small_font);
             wchar_t model_label[96]{};
             std::swprintf(model_label, std::size(model_label),
@@ -3674,8 +3722,8 @@ void draw_tools_panel_overlay(HDC device_context, const RECT& client_area)
                     L"Mass %.3g amu · radius %.0f pm"),
                 element->atomic_mass, element->covalent_radius_pm);
             draw_text(device_context, model_label,
-                RECT{panel.left + 12, panel.top + 376,
-                    panel.right - 12, panel.top + 398},
+                RECT{panel.left + 12, panel.top + 470,
+                    panel.right - 12, panel.top + 492},
                 muted_text_color, small_font);
         }
         return;
@@ -5847,6 +5895,7 @@ void open_project_dialog(HWND owner)
     chart_sample_count = 0;
     chart_last_recorded_step = 0;
     chart_selection_initialized = false;
+    particle_trails.clear();
     telemetry.simulation_sample_started_at = 0;
     telemetry.last_simulation_step_sample = 0;
     telemetry.simulation_steps_per_second = 0.0;
@@ -6044,6 +6093,42 @@ double chart_sample_value(std::size_t sample_index,
         return sample.system_values[quantity - 9];
     }
     return sample_particle_quantity(sample, particle_slot, quantity);
+}
+
+void record_particle_trails()
+{
+    const auto& metrics = simulation_engine.metrics();
+    const auto& particles = simulation_engine.particles();
+    const std::size_t particle_count = particles.size();
+
+    if (!particle_trails.enabled())
+    {
+        particle_trails.sync_particle_count(particle_count);
+        return;
+    }
+    if (metrics.steps % ui::ParticleTrailSystem::record_stride != 0)
+    {
+        particle_trails.sync_particle_count(particle_count);
+        return;
+    }
+
+    static std::vector<float> positions;
+    positions.resize(particle_count * 3);
+    for (std::size_t index = 0; index < particle_count; ++index)
+    {
+        const Vec3& position = particles[index].position;
+        positions[index * 3 + 0] = static_cast<float>(position.x);
+        positions[index * 3 + 1] = static_cast<float>(position.y);
+        positions[index * 3 + 2] = static_cast<float>(position.z);
+    }
+
+    std::vector<std::size_t> selection = current_selection();
+    if (selection.size() > ui::ParticleTrailSystem::maximum_trails)
+    {
+        selection.resize(ui::ParticleTrailSystem::maximum_trails);
+    }
+    particle_trails.record(metrics.steps, positions.data(), particle_count,
+        selection.data(), selection.size());
 }
 
 void record_chart_sample()
@@ -8109,6 +8194,7 @@ void reset_selection_after_deletion()
     chart_next_sample = 0;
     chart_last_recorded_step = simulation_engine.metrics().steps;
     chart_selection_initialized = false;
+    particle_trails.clear();
 }
 
 bool record_undo_state(HWND window)
@@ -8257,6 +8343,7 @@ void clear_entire_world(HWND window)
     reset_selection_after_deletion();
     chart_samples.clear();
     chart_recording = false;
+    particle_trails.clear();
     invalidate_simulation_ui(window, true);
 }
 
@@ -8616,6 +8703,7 @@ void create_gas_sample(HWND window)
     {
         return;
     }
+    particle_trails.clear();
     const double spacing = (std::max)(1.0,
         element_model_sigma(*element) * 1.5);
     const int side = simulation_engine.config().two_dimensional ? 8 : 4;
@@ -8682,6 +8770,7 @@ void create_ionic_pair_sample(HWND window)
     {
         return;
     }
+    particle_trails.clear();
     const double separation = (std::max)(1.5,
         element_model_sigma(*element) * 1.5);
     const double center_z = simulation_engine.config().two_dimensional
@@ -8714,6 +8803,7 @@ void create_water_sample(HWND window)
     {
         return;
     }
+    particle_trails.clear();
 
     const double half_angle = 52.25 * pi / 180.0;
     const double center_x = camera_state.target.x + 5.0;
@@ -8778,6 +8868,7 @@ void create_crystal_sample(HWND window)
     {
         return;
     }
+    particle_trails.clear();
 
     const elements::Element* sodium = elements::find(11);
     const elements::Element* chlorine = elements::find(17);
@@ -9381,6 +9472,7 @@ void update_simulation(HWND window)
                 0.0, simulation_time_accumulator - time_step);
             transient_force_indices_since_snapshot.clear();
             record_chart_sample();
+            record_particle_trails();
         }
         else if (!context->succeeded)
         {
@@ -10654,7 +10746,7 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
                 workspace_page == WorkspacePage::objects ? 17 :
                 workspace_page == WorkspacePage::settings ? 12 :
                 workspace_page == WorkspacePage::dynamics ? 7 :
-                    workspace_page == WorkspacePage::experiments ? 10 :
+                    workspace_page == WorkspacePage::experiments ? 11 :
                     workspace_page == WorkspacePage::thermodynamics ? 2 : 0;
             for (int row = 0; row < row_count; ++row)
             {
@@ -10825,6 +10917,10 @@ LRESULT CALLBACK window_procedure(HWND window, UINT message, WPARAM w_param, LPA
                         break;
                     case 9:
                         create_crystal_sample(window);
+                        break;
+                    case 10:
+                        particle_trails.set_enabled(!particle_trails.enabled());
+                        invalidate_simulation_ui(window, true);
                         break;
                     default:
                         break;
